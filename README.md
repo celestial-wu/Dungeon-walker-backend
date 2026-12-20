@@ -1,0 +1,100 @@
+# 地城行者角色创建后端
+
+角色创建页位于 frontend/，由 Flask 提供页面和 JSON API。玩家先注册或登录账号，再通过四步向导创建 1 级 D&D 5e 2024 角色：基础、属性、技能与语言、职业特性。账号和角色都写入 SQLite；每个账号最多保存 3 个角色，创建接口会把角色绑定到当前登录账号。
+
+## 启动
+
+在 backend 目录运行：
+
+~~~powershell
+.\.venv\Scripts\Activate.ps1
+python main.py
+~~~
+
+服务默认监听 http://127.0.0.1:5000。SQLite 默认文件为 D:\devtools\data\dungeon_walker.sqlite3，也可通过 DUNGEON_DB_PATH 指定其他文件：
+
+~~~powershell
+$env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
+~~~
+
+## 代码结构
+
+- main.py：兼容入口，只负责创建应用并重新导出旧测试需要的符号。
+- app_factory.py：创建 Flask 应用、注册蓝图并初始化数据库。
+- config.py：路径、常量和规则目录。
+- db.py：SQLite 连接与表结构初始化。
+- character_rules.py：角色校验、属性计算和服务端规则。
+- auth.py：登录会话、注册登录接口和登录保护装饰器。
+- pages.py：登录页、角色栏位页、创建页和冒险界面。
+- character_routes.py：角色创建、读取、删除和健康检查接口。
+- serializers.py：数据库行到 API / 模板数据的转换。
+
+## 页面与接口
+
+- GET / 或 GET /login：登录页面。
+- GET /characters：当前账号的三个角色栏位。
+- GET /characters/new：角色创建页面（需要登录）。
+- `GET /game/<character_id>`：进入指定角色的冒险界面（需要登录且只能访问自己的角色）。
+- GET /health：服务健康状态和当前规则版本。
+- `POST /api/v1/characters/preview` 接受未填完整的建角选项，仅返回 `derived`，不写入数据库。正式创建仍会执行完整校验和重算。
+- POST /api/v1/auth/register、POST /api/v1/auth/login、POST /api/v1/auth/logout：账号会话。
+- GET /api/v1/me：读取当前账号及其角色。
+- POST /api/v1/characters：校验并创建角色。请求使用 application/json；前端会发送 Idempotency-Key，以便安全重试。
+- GET /api/v1/characters/<id>：读取已创建角色。
+- `DELETE /api/v1/characters/<id>` 仅允许已登录用户永久删除自己的角色。成功返回 204 并释放栏位，未登录返回 401，角色不存在或不属于当前用户时返回 404。
+
+## 创建角色请求
+
+下面是可创建的战士示例。士兵背景自动提供运动和威吓，所以职业技能从战士的其他选项中选择。角色开始时没有护甲或盾牌，不需要发送 equipment 字段。
+
+~~~json
+{
+  "owner_id": "user-001",
+  "name": "艾拉",
+  "rule_set": "2024",
+  "level": 1,
+  "species_id": "human",
+  "lineage_id": null,
+  "class_id": "fighter",
+  "subclass_id": null,
+  "background_id": "soldier",
+  "ability_generation": {
+    "method": "standard_array",
+    "scores": {"str": 15, "dex": 14, "con": 13, "int": 12, "wis": 10, "cha": 8}
+  },
+  "background_boosts": {"str": 2, "dex": 0, "con": 1, "int": 0, "wis": 0, "cha": 0},
+  "choices": {
+    "species": {"size": "medium", "skill_id": "nature", "origin_feat_id": "lucky"},
+    "class_skill_ids": ["acrobatics", "perception"],
+    "languages": ["common", "dwarvish", "elvish"],
+    "origin_feat_id": "savage_attacker",
+    "class_feature_selections": {"fighting_style": "defense"}
+  }
+}
+~~~
+
+background_boosts 必须符合所选背景允许的属性，并采用 +2/+1 或三个 +1 的分配。后端根据背景自动确认起源专长；客户端提供的 AC、HP 等派生数值不会被信任。没有显式提供装备时，角色以无护甲且没有盾牌的状态创建。提交起始护甲或盾牌会被拒绝。
+
+## 族裔选择
+
+族裔按《玩家手册 2024》第四章排序。变更 catalog.json 后需重新启动 Flask 才会载入新目录。
+
+- 根字段 `lineage_id` 用于龙裔、精灵、侏儒、歌利亚和提夫林，取值来自相应族裔的 `lineages[].id`。其他族裔留空（null）。
+- `choices.species` 只传适用字段。阿斯莫、人类和提夫林选择 `size`（medium 或 small）。精灵、侏儒和提夫林选择 `spellcasting_ability`（int、wis 或 cha）。
+- 人类和精灵选择 `skill_id`。人类还需选择 `origin_feat_id`，与背景的 `choices.origin_feat_id` 分开保存。旧版人类请求省略整个 `choices.species` 时保留原有行为，不代选技能或专长。
+- 例如小型阿斯莫传 `"species": {"size": "small"}`。石巨人先祖的歌利亚传 `"lineage_id": "stone"` 和 `"choices": {"species": {}, …}`。派生结果位于 `derived.species`。
+
+## 特性效果
+
+建角预览和保存共用 `character_rules.calculate_derived`。规则目录中的 `effects` 由 [effects.py](effects.py) 按条件和来源合并。可展开角色卡的“计算明细”核对数值。新增规则、装备和法术重算的示例见[特性效果说明](../docs/character-effects.md)。
+
+在项目根目录运行 `backend\.venv\Scripts\python.exe -m unittest discover -s backend/tests`。测试使用临时数据库。
+
+## 当前规则范围
+
+规则目录在 backend/rules/2024/catalog.json，目前含 12 个职业、10 个族裔和完整的 16 种 2024 玩家手册背景。向导使用 27 点购点分配属性，初始六项属性均为 8，玩家自行分配并正好花费 27 点；背景提升、背景技能与工具熟练、职业技能、两门额外标准语言，以及目录中定义的 1 级职业选择也由向导处理。职业技能不能与背景技能重复；德鲁伊自动获得德鲁伊语；游荡者自动获得盗贼黑话、另选一门未重复语言，专精技能使用双倍熟练加值；魔契师必须选择一项有效的 1 级魔能祈唤。矮人刚毅会计入 1 级生命值。
+
+后端重新校验输入并保存属性、调整值、生命值、无装备 AC、先攻、熟练加值、技能、豁免、被动察觉、施法 DC、选择结果和规则快照。职业目录仍记录护甲与盾牌熟练，供后续游戏功能使用；开卡界面不提供装备选择。
+
+职业、族裔、专长及施法效果的详细规则尚不完整。完整法术选择、职业资源、战斗与升级和服务端草稿存储属于后续工作。details 仍可作为可选 API 数据保存，但当前向导不收集外观、性格或背景故事。
+

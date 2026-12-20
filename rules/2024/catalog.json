@@ -1,0 +1,1139 @@
+{
+  "skills": {
+    "acrobatics": "敏捷",
+    "animal_handling": "感知",
+    "arcana": "智力",
+    "athletics": "力量",
+    "deception": "魅力",
+    "history": "智力",
+    "insight": "感知",
+    "intimidation": "魅力",
+    "investigation": "智力",
+    "medicine": "感知",
+    "nature": "智力",
+    "perception": "感知",
+    "performance": "魅力",
+    "persuasion": "魅力",
+    "religion": "智力",
+    "sleight_of_hand": "敏捷",
+    "stealth": "敏捷",
+    "survival": "感知"
+  },
+  "species": {
+    "aasimar": {
+      "name": "阿斯莫",
+      "description": "天界之力流淌在你的血脉中。你能以触碰治愈伤口，也能在黑暗中唤起光明。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["天界抗性", "黑暗视觉", "治愈之手", "光辉掌者"],
+      "trait_details": {
+        "天界抗性": "你对光耀和暗蚀伤害具有抗性。",
+        "黑暗视觉": "拥有 60 尺黑暗视觉。",
+        "治愈之手": "用魔法动作触碰一个生物，为其恢复等同于熟练加值枚 d4 之和的生命值（1 级为 2d4）。每次长休可用一次。",
+        "光辉掌者": "习得戏法「光亮术」，以魅力施法。"
+      },
+      "size_options": ["medium", "small"],
+      "darkvision": 60,
+      "resistances": ["光耀", "暗蚀"],
+      "cantrips": ["光亮术"],
+      "spellcasting_ability": "cha",
+      "later_traits": ["3 级 · 天启。每次长休可用一次附赠动作变身 1 分钟，发动时选择天堂飞翼、内耀辉光或死灵环绕。"]
+    },
+    "dragonborn": {
+      "name": "龙裔",
+      "description": "龙族先祖决定了你吐息的力量，也赋予你对相应伤害的抗性。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["龙族血统", "吐息武器", "伤害抗性", "黑暗视觉"],
+      "trait_details": {
+        "龙族血统": "选择一种巨龙先祖，决定吐息和抗性的伤害类型。",
+        "吐息武器": "在自己回合用吐息替代攻击动作中的一次攻击。选择 15 尺锥形或长 30 尺、宽 5 尺的线形区域。敏捷豁免失败受 1d10 伤害，成功减半。DC 为 8 + 体质调整值 + 熟练加值。长休后可用次数等于熟练加值。",
+        "伤害抗性": "抵抗与吐息同类型的伤害。",
+        "黑暗视觉": "拥有 60 尺黑暗视觉。"
+      },
+      "darkvision": 60,
+      "lineage_label": "龙族血统",
+      "lineages": [
+        {
+          "id": "white",
+          "name": "白龙",
+          "damage_type": "寒冷"
+        },
+        {
+          "id": "black",
+          "name": "黑龙",
+          "damage_type": "强酸"
+        },
+        {
+          "id": "green",
+          "name": "绿龙",
+          "damage_type": "毒素"
+        },
+        {
+          "id": "blue",
+          "name": "蓝龙",
+          "damage_type": "闪电"
+        },
+        {
+          "id": "red",
+          "name": "红龙",
+          "damage_type": "火焰"
+        },
+        {
+          "id": "brass",
+          "name": "黄铜龙",
+          "damage_type": "火焰"
+        },
+        {
+          "id": "copper",
+          "name": "赤铜龙",
+          "damage_type": "强酸"
+        },
+        {
+          "id": "bronze",
+          "name": "青铜龙",
+          "damage_type": "闪电"
+        },
+        {
+          "id": "silver",
+          "name": "银龙",
+          "damage_type": "寒冷"
+        },
+        {
+          "id": "gold",
+          "name": "金龙",
+          "damage_type": "火焰"
+        }
+      ],
+      "later_traits": ["5 级 · 龙族飞翼。每次长休可用一次附赠动作获得等同于速度的飞行速度，最长 10 分钟。", "吐息伤害在 5、11、17 级依次提升至 2d10、3d10、4d10。"]
+    },
+    "dwarf": {
+      "name": "矮人",
+      "description": "世代与山岩为伴，你拥有强健的体魄，能在地下察觉远处的震动。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["黑暗视觉", "矮人体魄", "矮人刚毅", "石中精妙"],
+      "trait_details": {
+        "黑暗视觉": "拥有 120 尺黑暗视觉。",
+        "矮人体魄": "抵抗毒素伤害，在避免或结束中毒状态的豁免中具有优势。",
+        "矮人刚毅": "1 级生命值上限增加 1，此后每升一级再增加 1。",
+        "石中精妙": "以附赠动作获得 60 尺震颤感知，持续 10 分钟，须接触岩石表面。长休后可用次数等于熟练加值。"
+      },
+      "darkvision": 120,
+      "effects": [{"name": "矮人刚毅", "op": "add", "target": "hp", "value": 1, "per_level": true}],
+      "resistances": ["毒素"]
+    },
+    "elf": {
+      "name": "精灵",
+      "description": "悠长的生命让你与自然和魔法相伴，你以敏锐的感官探索世界。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["黑暗视觉", "精灵血系", "妖精血统", "敏锐感官", "出神"],
+      "trait_details": {
+        "黑暗视觉": "拥有 60 尺黑暗视觉。",
+        "精灵血系": "从卓尔、高等精灵和木精灵中选择血系，并选择智力、感知或魅力施法。",
+        "妖精血统": "在避免或结束魅惑状态的豁免中具有优势。",
+        "敏锐感官": "获得洞悉、察觉或求生中的一项熟练。",
+        "出神": "无需睡眠，魔法无法使你入睡。清醒冥想 4 小时即可完成长休。"
+      },
+      "darkvision": 60,
+      "skill_options": ["insight", "perception", "survival"],
+      "spellcasting_options": ["int", "wis", "cha"],
+      "lineage_label": "精灵血系",
+      "lineages": [
+        {
+          "id": "drow",
+          "name": "卓尔",
+          "darkvision": 120,
+          "cantrips": ["舞光术"],
+          "later_spells": ["妖火", "黑暗术"]
+        },
+        {
+          "id": "high_elf",
+          "name": "高等精灵",
+          "cantrips": ["魔法伎俩"],
+          "description": "长休后可以换成另一道法师戏法。",
+          "later_spells": ["侦测魔法", "迷踪步"]
+        },
+        {
+          "id": "wood_elf",
+          "name": "木精灵",
+          "speed": 35,
+          "cantrips": ["德鲁伊伎俩"],
+          "later_spells": ["大步奔行", "行动无踪"]
+        }
+      ]
+    },
+    "gnome": {
+      "name": "侏儒",
+      "description": "你善于运用灵巧的双手和天生的魔法，或与动物交流，或制作精巧的发条装置。",
+      "size": "small",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["黑暗视觉", "侏儒狡黠", "侏儒血系"],
+      "trait_details": {
+        "黑暗视觉": "拥有 60 尺黑暗视觉。",
+        "侏儒狡黠": "智力、感知和魅力豁免具有优势。",
+        "侏儒血系": "选择森林侏儒或岩石侏儒，并选择智力、感知或魅力施法。"
+      },
+      "darkvision": 60,
+      "spellcasting_options": ["int", "wis", "cha"],
+      "lineage_label": "侏儒血系",
+      "lineages": [
+        {
+          "id": "forest_gnome",
+          "name": "森林侏儒",
+          "cantrips": ["次级幻象"],
+          "prepared_spells": ["动物交谈"],
+          "description": "始终准备「动物交谈」。长休后可免费施展等同于熟练加值的次数，也可用法术位施展。"
+        },
+        {
+          "id": "rock_gnome",
+          "name": "岩石侏儒",
+          "cantrips": ["修复术", "魔法伎俩"],
+          "description": "花 10 分钟制作能触发一种魔法伎俩效果的发条装置。最多同时保有三件，每件持续 8 小时。"
+        }
+      ]
+    },
+    "goliath": {
+      "name": "歌利亚",
+      "description": "你的身高可达八尺。巨人先祖赋予你强健的体格和一种独特的超自然恩惠。",
+      "size": "medium",
+      "speed": 35,
+      "languages": ["common"],
+      "traits": ["巨人先祖", "身强力壮"],
+      "trait_details": {
+        "巨人先祖": "选择一种先祖恩惠。使用次数等于熟练加值（1 级为 2 次），长休后全部恢复。",
+        "身强力壮": "为结束受擒状态进行的属性检定具有优势。计算载重时视为大一级体型。"
+      },
+      "lineage_label": "巨人先祖",
+      "lineages": [
+        {
+          "id": "cloud",
+          "name": "云巨人 · 云之远迹",
+          "description": "用附赠动作传送到 30 尺内可见且未被占据的空间。"
+        },
+        {
+          "id": "fire",
+          "name": "火巨人 · 火之燃烧",
+          "description": "攻击检定命中并造成伤害时，可追加 1d10 火焰伤害。"
+        },
+        {
+          "id": "frost",
+          "name": "霜巨人 · 霜之刺骨",
+          "description": "攻击检定命中并造成伤害时，可追加 1d6 寒冷伤害，目标速度降低 10 尺，直到你的下一回合开始。"
+        },
+        {
+          "id": "hill",
+          "name": "山丘巨人 · 山之翻撞",
+          "description": "攻击检定命中大型或更小的生物并造成伤害时，可令其倒地。"
+        },
+        {
+          "id": "stone",
+          "name": "石巨人 · 石之坚韧",
+          "description": "受到伤害时，用反应减少 1d12 + 体质调整值的伤害。"
+        },
+        {
+          "id": "storm",
+          "name": "风暴巨人 · 岚之暴鸣",
+          "description": "被 60 尺内的生物伤害时，用反应对其造成 1d8 雷鸣伤害。"
+        }
+      ],
+      "later_traits": ["5 级 · 大型形态。空间足够时，使用附赠动作变为大型，最多 10 分钟。力量检定具有优势，速度增加 10 尺。每次长休可用一次。"]
+    },
+    "halfling": {
+      "name": "半身人",
+      "description": "小巧的身形包藏着勇气与乐观，你总能在困境中找到一丝好运。",
+      "size": "small",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["勇气", "半身人灵巧", "幸运", "天生善匿"],
+      "trait_details": {
+        "勇气": "在避免或结束恐慌状态的豁免中具有优势。",
+        "半身人灵巧": "可以穿过比你大的生物所占的空间，但不能停留其中。",
+        "幸运": "D20 检定的 d20 掷出 1 时可以重掷，必须采用新结果。",
+        "天生善匿": "被至少比你大一级的生物遮蔽时也可以躲藏。"
+      }
+    },
+    "human": {
+      "name": "人类",
+      "description": "适应力与好奇心驱使你踏上旅途，你可以额外选择一项技能和一项起源专长。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["适应力", "技能", "多才多艺"],
+      "trait_details": {
+        "适应力": "每次完成长休时获得英雄激励。",
+        "技能": "获得一项自选技能的熟练。",
+        "多才多艺": "获得一项自选起源专长，推荐「熟习」。"
+      },
+      "size_options": ["medium", "small"],
+      "skill_options": "all",
+      "extra_origin_feat": true
+    },
+    "orc": {
+      "name": "兽人",
+      "description": "你能在战场上迅速突进，在重创之下仍凭顽强的意志站稳脚跟。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["激昂冲锋", "黑暗视觉", "坚韧不屈"],
+      "trait_details": {
+        "激昂冲锋": "用附赠动作疾走，同时获得等于熟练加值的临时生命值。使用次数等于熟练加值，短休或长休后恢复。",
+        "黑暗视觉": "拥有 120 尺黑暗视觉。",
+        "坚韧不屈": "生命值降至 0 且未立即死亡时，可改为降至 1。每次长休可用一次。"
+      },
+      "darkvision": 120
+    },
+    "tiefling": {
+      "name": "提夫林",
+      "description": "异界血脉留下独特的外貌与魔法印记，你可以选择继承哪一种邪魔力量。",
+      "size": "medium",
+      "speed": 30,
+      "languages": ["common"],
+      "traits": ["黑暗视觉", "邪魔遗赠", "异界存在"],
+      "trait_details": {
+        "黑暗视觉": "拥有 60 尺黑暗视觉。",
+        "邪魔遗赠": "选择深渊、幽冥或炼狱遗赠，获得相应抗性和戏法，并选择智力、感知或魅力施法。",
+        "异界存在": "习得「奇术」，施法属性与邪魔遗赠相同。"
+      },
+      "size_options": ["medium", "small"],
+      "darkvision": 60,
+      "cantrips": ["奇术"],
+      "spellcasting_options": ["int", "wis", "cha"],
+      "lineage_label": "邪魔遗赠",
+      "lineages": [
+        {
+          "id": "abyssal",
+          "name": "深渊",
+          "resistances": ["毒素"],
+          "cantrips": ["毒气喷涌"],
+          "later_spells": ["致病射线", "定身类人"]
+        },
+        {
+          "id": "chthonic",
+          "name": "幽冥",
+          "resistances": ["暗蚀"],
+          "cantrips": ["颤栗之触"],
+          "later_spells": ["虚假生命", "衰弱射线"]
+        },
+        {
+          "id": "infernal",
+          "name": "炼狱",
+          "resistances": ["火焰"],
+          "cantrips": ["火焰箭"],
+          "later_spells": ["炼狱叱喝", "黑暗术"]
+        }
+      ]
+    }
+  },
+  "classes": {
+    "barbarian": {
+      "name": "野蛮人",
+      "hit_die": 12,
+      "primary_abilities": [
+        "str"
+      ],
+      "saving_throws": [
+        "str",
+        "con"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "animal_handling",
+        "athletics",
+        "intimidation",
+        "nature",
+        "perception",
+        "survival"
+      ],
+      "short_label": "近战 · 狂暴",
+      "description": "以狂暴激发战斗本能，在近身搏斗中承受重击，并用直接而强悍的力量突破困境。",
+      "level_1_features": [
+        {"name": "狂暴", "description": "以附赠动作进入狂暴；获得钝击、穿刺和挥砍抗性，并强化力量攻击。"},
+        {"name": "无甲防御", "description": "未穿护甲时，AC 为 10 + 敏捷调整值 + 体质调整值。",
+          "effects": [{"op": "ac_formula", "base": 10, "abilities": ["dex", "con"], "when": {"armored": false}}]},
+        {"name": "武器精通", "description": "选择两种简易或军用近战武器，使用其精通属性。"}
+      ],
+      "armor_training": ["light", "medium"],
+      "shield_training": true
+    },
+    "bard": {
+      "name": "吟游诗人",
+      "hit_die": 8,
+      "primary_abilities": [
+        "cha"
+      ],
+      "saving_throws": [
+        "dex",
+        "cha"
+      ],
+      "skill_choices": 3,
+      "skill_options": [
+        "acrobatics",
+        "animal_handling",
+        "arcana",
+        "athletics",
+        "deception",
+        "history",
+        "insight",
+        "intimidation",
+        "investigation",
+        "medicine",
+        "nature",
+        "perception",
+        "performance",
+        "persuasion",
+        "religion",
+        "sleight_of_hand",
+        "stealth",
+        "survival"
+      ],
+      "spellcasting_ability": "cha",
+      "short_label": "辅助 · 施法",
+      "description": "以音乐、故事与魔法鼓舞同伴，凭借广博技艺和出色口才应对战斗与交涉。",
+      "level_1_features": [
+        {"name": "吟游诗人激励", "description": "以附赠动作激励盟友，赋予 d6 吟游诗人激励骰；使用次数至少为 1，长休恢复。"},
+        {"name": "施法", "description": "获得戏法与一环法术施法能力；法术选择将在后续游戏流程中完成。"}
+      ],
+      "armor_training": [
+        "light"
+      ],
+      "shield_training": false
+    },
+    "cleric": {
+      "name": "牧师",
+      "hit_die": 8,
+      "primary_abilities": [
+        "wis"
+      ],
+      "saving_throws": [
+        "wis",
+        "cha"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "history",
+        "insight",
+        "medicine",
+        "persuasion",
+        "religion"
+      ],
+      "spellcasting_ability": "wis",
+      "short_label": "神术 · 支援",
+      "description": "借助神圣力量治疗、守护与惩戒，以信念支持同伴，在危急时刻照亮前路。",
+      "level_1_features": [
+        {"name": "施法", "description": "获得牧师戏法与一环法术施法能力。"},
+        {"name": "圣职", "description": "选择守护者或奇术使，决定战斗训练或额外神术能力。"}
+      ],
+      "level_1_choices": [
+        {"id": "divine_order", "name": "圣职", "type": "single", "options": [
+          {"id": "protector", "name": "守护者", "description": "获得军用武器熟练与重甲受训。",
+            "effects": [{"op": "grant", "target": "armor_training", "value": "heavy"}, {"op": "grant", "target": "weapon_training", "value": "martial"}]},
+          {"id": "thaumaturge", "name": "奇术使", "description": "获得一道额外牧师戏法，智力（奥秘、宗教）检定加上感知调整值，至少 +1。",
+            "effects": [{"op": "add", "target": "skill.arcana", "value": "wis", "minimum": 1}, {"op": "add", "target": "skill.religion", "value": "wis", "minimum": 1}, {"op": "add", "target": "extra_cantrips", "value": 1}]}
+        ]}
+      ],
+      "armor_training": [
+        "light",
+        "medium"
+      ],
+      "shield_training": true
+    },
+    "druid": {
+      "name": "德鲁伊",
+      "hit_die": 8,
+      "primary_abilities": [
+        "wis"
+      ],
+      "saving_throws": [
+        "int",
+        "wis"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "arcana",
+        "animal_handling",
+        "insight",
+        "medicine",
+        "nature",
+        "perception",
+        "religion",
+        "survival"
+      ],
+      "spellcasting_ability": "wis",
+      "short_label": "自然 · 施法",
+      "description": "与荒野建立联系，调动自然魔法与形态变化，在守护和探索中寻找平衡。",
+      "level_1_features": [
+        {"name": "德鲁伊语", "description": "掌握德鲁伊语，始终准备「动物交谈」。",
+          "effects": [{"op": "grant", "target": "languages", "value": "druidic"}, {"op": "grant", "target": "prepared_spells", "value": "动物交谈"}]},
+        {"name": "施法", "description": "获得德鲁伊戏法与一环法术施法能力。"},
+        {"name": "原初职能", "description": "选择术师或卫士，决定额外自然魔法或战斗训练。"}
+      ],
+      "level_1_choices": [
+        {"id": "primal_order", "name": "原初职能", "type": "single", "options": [
+          {"id": "magician", "name": "术师", "description": "获得一道额外德鲁伊戏法，智力（奥秘、自然）检定加上感知调整值，至少 +1。",
+            "effects": [{"op": "add", "target": "skill.arcana", "value": "wis", "minimum": 1}, {"op": "add", "target": "skill.nature", "value": "wis", "minimum": 1}, {"op": "add", "target": "extra_cantrips", "value": 1}]},
+          {"id": "warden", "name": "卫士", "description": "获得军用武器熟练与中甲受训。",
+            "effects": [{"op": "grant", "target": "armor_training", "value": "medium"}, {"op": "grant", "target": "weapon_training", "value": "martial"}]}
+        ]}
+      ],
+      "armor_training": ["light"],
+      "shield_training": true
+    },
+    "fighter": {
+      "name": "战士",
+      "hit_die": 10,
+      "primary_abilities": [
+        "str",
+        "dex"
+      ],
+      "saving_throws": [
+        "str",
+        "con"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "acrobatics",
+        "animal_handling",
+        "athletics",
+        "history",
+        "insight",
+        "intimidation",
+        "perception",
+        "survival"
+      ],
+      "short_label": "武器 · 战斗",
+      "description": "专注武器、护甲与战斗技艺，在前线攻防之间灵活切换，以可靠实力赢得胜利。",
+      "level_1_features": [
+        {"name": "战斗风格", "description": "选择一项战斗风格专长。"},
+        {"name": "回气", "description": "以附赠动作恢复 1d10 + 战士等级生命值；短休恢复一次使用次数。"},
+        {"name": "武器精通", "description": "掌握三种简易或军用武器的精通属性。"}
+      ],
+      "level_1_choices": [
+        {"id": "fighting_style", "name": "战斗风格", "type": "single", "options": [
+          {"id": "archery", "name": "弓术", "description": "远程武器攻击检定获得 +2。"},
+          {"id": "blind_fighting", "name": "盲斗", "description": "获得 10 尺盲视。",
+            "effects": [{"op": "max", "target": "blindsight", "value": 10}]},
+          {"id": "defense", "name": "防御", "description": "穿着受训护甲时 AC +1。",
+            "effects": [{"op": "add", "target": "ac", "value": 1, "when": {"armored": true, "trained": true}}]},
+          {"id": "dueling", "name": "决斗", "description": "单手持用近战武器且另一只手空闲时，伤害 +2。"},
+          {"id": "great_weapon_fighting", "name": "巨武器战斗", "description": "双手或多用途武器伤害骰掷出 1 或 2 时可重掷一次。"},
+          {"id": "interception", "name": "截击", "description": "用反应减少邻近盟友受到的伤害。"},
+          {"id": "protection", "name": "防护", "description": "持盾时用反应干扰邻近敌人对盟友的攻击。"},
+          {"id": "thrown_weapon_fighting", "name": "投掷武器战斗", "description": "投掷武器攻击获得 +2 伤害。"},
+          {"id": "two_weapon_fighting", "name": "双武器战斗", "description": "双持攻击的伤害可加上属性调整值。"},
+          {"id": "unarmed_fighting", "name": "徒手战斗", "description": "徒手打击伤害提升。"}
+        ]}
+      ],
+      "armor_training": [
+        "light",
+        "medium",
+        "heavy"
+      ],
+      "shield_training": true
+    },
+    "monk": {
+      "name": "武僧",
+      "hit_die": 8,
+      "primary_abilities": [
+        "dex",
+        "wis"
+      ],
+      "saving_throws": [
+        "str",
+        "dex"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "acrobatics",
+        "athletics",
+        "history",
+        "insight",
+        "religion",
+        "stealth"
+      ],
+      "spellcasting_ability": null,
+      "short_label": "徒手 · 机动",
+      "description": "磨炼身心与徒手技艺，以灵活步法和敏捷打击穿梭战场，追求自身力量的完善。",
+      "level_1_features": [
+        {"name": "武艺", "description": "未穿护甲且未持盾时，可用敏捷进行武僧武器攻击，并以附赠动作徒手打击。"},
+        {"name": "无甲防御", "description": "未穿护甲且未持盾时，AC 为 10 + 敏捷调整值 + 感知调整值。",
+          "effects": [{"op": "ac_formula", "base": 10, "abilities": ["dex", "wis"], "when": {"armored": false, "shield": false}}]}
+      ],
+      "armor_training": [],
+      "shield_training": false
+    },
+    "paladin": {
+      "name": "圣武士",
+      "hit_die": 10,
+      "primary_abilities": [
+        "str",
+        "cha"
+      ],
+      "saving_throws": [
+        "wis",
+        "cha"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "athletics",
+        "insight",
+        "intimidation",
+        "medicine",
+        "persuasion",
+        "religion"
+      ],
+      "spellcasting_ability": "cha",
+      "short_label": "近战 · 神术",
+      "description": "将誓言化作行动，以武器和神圣魔法守护同伴，坚定走在自己选择的道路上。",
+      "level_1_features": [
+        {"name": "圣疗", "description": "获得治疗能量池，容量为圣武士等级的 5 倍，可用附赠动作治疗。"},
+        {"name": "施法", "description": "获得一环圣武士法术施法能力；法术选择将在后续游戏流程中完成。"},
+        {"name": "武器精通", "description": "掌握两种简易或军用武器的精通属性。"}
+      ],
+      "armor_training": [
+        "light",
+        "medium",
+        "heavy"
+      ],
+      "shield_training": true
+    },
+    "ranger": {
+      "name": "游侠",
+      "hit_die": 10,
+      "primary_abilities": [
+        "dex",
+        "wis"
+      ],
+      "saving_throws": [
+        "str",
+        "dex"
+      ],
+      "skill_choices": 3,
+      "skill_options": [
+        "animal_handling",
+        "athletics",
+        "insight",
+        "investigation",
+        "nature",
+        "perception",
+        "stealth",
+        "survival"
+      ],
+      "spellcasting_ability": "wis",
+      "short_label": "探索 · 追猎",
+      "description": "善于荒野探索、追踪与武器作战，以自然魔法和敏锐观察引领队伍穿越险境。",
+      "level_1_features": [
+        {"name": "宿敌", "description": "始终准备猎人印记，并获得额外使用次数。"},
+        {"name": "施法", "description": "获得一环游侠法术施法能力；法术选择将在后续游戏流程中完成。"},
+        {"name": "武器精通", "description": "掌握两种简易或军用武器的精通属性。"}
+      ],
+      "armor_training": [
+        "light",
+        "medium"
+      ],
+      "shield_training": true
+    },
+    "rogue": {
+      "name": "游荡者",
+      "hit_die": 8,
+      "primary_abilities": [
+        "dex"
+      ],
+      "saving_throws": [
+        "dex",
+        "int"
+      ],
+      "skill_choices": 4,
+      "skill_options": [
+        "acrobatics",
+        "athletics",
+        "deception",
+        "insight",
+        "intimidation",
+        "investigation",
+        "perception",
+        "performance",
+        "persuasion",
+        "sleight_of_hand",
+        "stealth"
+      ],
+      "short_label": "技巧 · 潜行",
+      "description": "依靠机敏、潜行与精熟技巧寻找破绽，在复杂环境中把握转瞬即逝的机会。",
+      "level_1_features": [
+        {"name": "专精", "description": "从已熟练的技能中选择两项，获得专精。"},
+        {"name": "偷袭", "description": "每回合一次，满足条件时造成额外 1d6 伤害。"},
+        {"name": "盗贼黑话", "description": "掌握盗贼黑话，并额外选择一门语言。",
+          "effects": [{"op": "grant", "target": "languages", "value": "thieves_cant"}]},
+        {"name": "武器精通", "description": "掌握两种已熟练武器的精通属性。"}
+      ],
+      "level_1_choices": [
+        {"id": "expertise", "effects": [{"op": "grant", "target": "expertise_skills", "from_selection": true}], "name": "技能专精", "type": "skills", "count": 2, "description": "从已获得熟练的技能中选择两项。"},
+        {"id": "rogue_language", "effects": [{"op": "grant", "target": "languages", "from_selection": true}], "name": "额外语言", "type": "choice", "count": 1, "description": "从标准或稀有语言表中选择一门尚未掌握的语言。", "options": [
+          {"id": "common_sign", "name": "通用手语"},
+          {"id": "draconic", "name": "龙语"},
+          {"id": "dwarvish", "name": "矮人语"},
+          {"id": "elvish", "name": "精灵语"},
+          {"id": "giant", "name": "巨人语"},
+          {"id": "gnomish", "name": "侏儒语"},
+          {"id": "goblin", "name": "地精语"},
+          {"id": "halfling", "name": "半身人语"},
+          {"id": "orc", "name": "兽人语"},
+          {"id": "abyssal", "name": "深渊语"},
+          {"id": "celestial", "name": "天界语"},
+          {"id": "deep_speech", "name": "深潜语"},
+          {"id": "druidic", "name": "德鲁伊语"},
+          {"id": "infernal", "name": "炼狱语"},
+          {"id": "primordial", "name": "原初语"},
+          {"id": "sylvan", "name": "森语"},
+          {"id": "undercommon", "name": "幽暗地域通用语"}
+        ]}
+      ],
+      "armor_training": [
+        "light"
+      ],
+      "shield_training": false
+    },
+    "sorcerer": {
+      "name": "术士",
+      "hit_die": 6,
+      "primary_abilities": [
+        "cha"
+      ],
+      "saving_throws": [
+        "con",
+        "cha"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "arcana",
+        "deception",
+        "insight",
+        "intimidation",
+        "persuasion",
+        "religion"
+      ],
+      "spellcasting_ability": "cha",
+      "short_label": "天赋 · 施法",
+      "description": "魔法由自身天赋涌现，你学习驾驭这份力量，并以灵活的施法方式塑造战局。",
+      "level_1_features": [
+        {"name": "施法", "description": "获得术士戏法与一环法术施法能力。"},
+        {"name": "先天术法", "description": "以附赠动作激活魔法源泉，强化法术豁免 DC 并获得施法优势。"}
+      ],
+      "armor_training": [],
+      "shield_training": false
+    },
+    "warlock": {
+      "name": "魔契师",
+      "hit_die": 8,
+      "primary_abilities": [
+        "cha"
+      ],
+      "saving_throws": [
+        "wis",
+        "cha"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "arcana",
+        "deception",
+        "history",
+        "intimidation",
+        "investigation",
+        "nature",
+        "religion"
+      ],
+      "spellcasting_ability": "cha",
+      "short_label": "契约 · 施法",
+      "description": "通过与异界存在的契约接触奥秘，运用独特魔法和秘法能力探索未知领域。",
+      "level_1_features": [
+        {"name": "魔能祈唤", "description": "选择一项满足先决条件的祈唤，获得持续的魔法能力。"},
+        {"name": "契约魔法", "description": "掌握戏法与一环契约法术；法术选择将在后续游戏流程中完成。"}
+      ],
+      "level_1_choices": [
+        {"id": "eldritch_invocation", "name": "魔能祈唤", "type": "choice", "count": 1, "description": "选择一项 1 级时可用且无额外先决条件的祈唤。", "options": [
+          {"id": "armor_of_shadows", "name": "影之护甲", "description": "无需消耗法术位即可随时对自己施放法师护甲。",
+            "effects": [{"op": "grant", "target": "at_will_self", "value": "mage_armor"}]},
+          {"id": "eldritch_mind", "name": "魔能心智", "description": "专注法术的体质豁免具有优势。"},
+          {"id": "pact_of_the_blade", "name": "魔契之刃", "description": "召唤或绑定契约武器，并以魅力进行相关攻击与伤害检定。"},
+          {"id": "pact_of_the_chain", "name": "魔契之链", "description": "获得召唤契约魔宠的能力。"},
+          {"id": "pact_of_the_tome", "name": "魔契之书", "description": "获得记载额外戏法与仪式法术的影之书。"}
+        ]}
+      ],
+      "armor_training": [
+        "light"
+      ],
+      "shield_training": false
+    },
+    "wizard": {
+      "name": "法师",
+      "hit_die": 6,
+      "primary_abilities": [
+        "int"
+      ],
+      "saving_throws": [
+        "int",
+        "wis"
+      ],
+      "skill_choices": 2,
+      "skill_options": [
+        "arcana",
+        "history",
+        "insight",
+        "investigation",
+        "medicine",
+        "religion"
+      ],
+      "spellcasting_ability": "int",
+      "short_label": "奥术 · 学识",
+      "description": "通过研究与练习掌握奥术，将知识编织为法术，以准备和智慧解决旅途难题。",
+      "level_1_features": [
+        {"name": "施法", "description": "获得法师戏法与法术书，记录六道一环法师法术。"},
+        {"name": "仪式学家", "description": "可从法术书施展具有仪式标签的法术。"},
+        {"name": "奥术回想", "description": "长休后可短暂冥想，恢复已消耗的低环法术位。"}
+      ],
+      "armor_training": [],
+      "shield_training": false
+    }
+  },
+  "backgrounds": {
+    "acolyte": {
+      "name": "侍僧",
+      "skills": [
+        "insight",
+        "religion"
+      ],
+      "ability_options": [
+        "int",
+        "wis",
+        "cha"
+      ],
+      "origin_feat_id": "magic_initiate_cleric",
+      "tool_proficiencies": [
+        "calligrapher_tools"
+      ],
+      "description": "曾在神殿中服务与学习，宗教知识和日常仪式让你熟悉信念在人们生活中的力量。"
+    },
+    "artisan": {
+      "name": "工匠",
+      "skills": ["investigation", "persuasion"],
+      "ability_options": ["str", "dex", "int"],
+      "origin_feat_id": "crafter",
+      "tool_choice": {
+        "id": "artisan_tool",
+        "name": "工匠工具",
+        "options": [
+          {"id": "alchemists_supplies", "name": "炼金工具"},
+          {"id": "brewers_supplies", "name": "酿酒工具"},
+          {"id": "calligrapher_tools", "name": "书法工具"},
+          {"id": "carpenter_tools", "name": "木匠工具"},
+          {"id": "cartographer_tools", "name": "制图工具"},
+          {"id": "cobbler_tools", "name": "鞋匠工具"},
+          {"id": "cook_utensils", "name": "厨师工具"},
+          {"id": "glassblower_tools", "name": "玻璃匠工具"},
+          {"id": "jeweler_tools", "name": "珠宝匠工具"},
+          {"id": "leatherworker_tools", "name": "皮匠工具"},
+          {"id": "mason_tools", "name": "石匠工具"},
+          {"id": "painter_supplies", "name": "绘画工具"},
+          {"id": "potter_tools", "name": "陶工工具"},
+          {"id": "smith_tools", "name": "铁匠工具"},
+          {"id": "tinker_tools", "name": "修补工具"},
+          {"id": "weaver_tools", "name": "织工工具"},
+          {"id": "woodcarver_tools", "name": "木雕工具"}
+        ]
+      },
+      "description": "你在工坊中学习手艺与买卖，熟悉调查线索、沟通客户和制作物件。"
+    },
+    "charlatan": {
+      "name": "骗子",
+      "skills": ["deception", "sleight_of_hand"],
+      "ability_options": ["dex", "con", "cha"],
+      "origin_feat_id": "skilled",
+      "tool_proficiencies": ["forgery_kit"],
+      "description": "你靠伪装、话术和精心设计的骗局在城镇间谋生。"
+    },
+    "criminal": {
+      "name": "罪犯",
+      "skills": [
+        "sleight_of_hand",
+        "stealth"
+      ],
+      "ability_options": [
+        "dex",
+        "con",
+        "int"
+      ],
+      "origin_feat_id": "alert",
+      "tool_proficiencies": [
+        "thieves_tools"
+      ],
+      "description": "在阴影与街巷中学会谋生，你熟悉隐秘行动，也知道如何在危险局势中寻找出路。"
+    },
+    "entertainer": {
+      "name": "艺人",
+      "skills": [
+        "acrobatics",
+        "performance"
+      ],
+      "ability_options": [
+        "str",
+        "dex",
+        "cha"
+      ],
+      "origin_feat_id": "musician",
+      "tool_choice": {
+        "id": "musical_instrument",
+        "name": "乐器",
+        "options": [{"id": "musical_instrument", "name": "任意一种乐器"}]
+      },
+      "description": "舞台、歌声或表演曾是你的生活，以身手与感染力吸引观众，如今为旅途书写新篇。"
+    },
+    "farmer": {
+      "name": "农民",
+      "skills": ["animal_handling", "nature"],
+      "ability_options": ["str", "con", "wis"],
+      "origin_feat_id": "tough",
+      "tool_proficiencies": ["carpenter_tools"],
+      "description": "你在农庄劳作多年，照料动物、耕种土地，也磨炼出耐心和强健体魄。"
+    },
+    "guard": {
+      "name": "警卫",
+      "skills": ["athletics", "perception"],
+      "ability_options": ["str", "int", "wis"],
+      "origin_feat_id": "alert",
+      "tool_proficiencies": ["gaming_set"],
+      "description": "你曾在城墙、塔楼或街道值守，训练出警觉的目光和守护他人的本领。"
+    },
+    "guide": {
+      "name": "向导",
+      "skills": ["stealth", "survival"],
+      "ability_options": ["dex", "con", "wis"],
+      "origin_feat_id": "magic_initiate_druid",
+      "tool_proficiencies": ["cartographer_tools"],
+      "description": "你在荒野中长大，熟悉隐蔽行进、野外求生和辨认道路。"
+    },
+    "hermit": {
+      "name": "隐士",
+      "skills": ["medicine", "religion"],
+      "ability_options": ["con", "wis", "cha"],
+      "origin_feat_id": "healer",
+      "tool_proficiencies": ["herbalism_kit"],
+      "description": "你曾远离聚落独居，在照看自己和沉思中积累了经验。"
+    },
+    "merchant": {
+      "name": "商人",
+      "skills": ["animal_handling", "persuasion"],
+      "ability_options": ["con", "int", "cha"],
+      "origin_feat_id": "lucky",
+      "tool_proficiencies": ["navigator_tools"],
+      "description": "你随商队旅行，熟悉货物流转、交易谈判和各地风俗。"
+    },
+    "noble": {
+      "name": "贵族",
+      "skills": ["history", "persuasion"],
+      "ability_options": ["str", "int", "cha"],
+      "origin_feat_id": "skilled",
+      "tool_proficiencies": ["gaming_set"],
+      "description": "你出身显赫家族，受过教育，也熟悉礼仪、宫廷往来和领导职责。"
+    },
+    "sage": {
+      "name": "贤者",
+      "skills": [
+        "arcana",
+        "history"
+      ],
+      "ability_options": [
+        "con",
+        "int",
+        "wis"
+      ],
+      "origin_feat_id": "magic_initiate_wizard",
+      "tool_proficiencies": [
+        "calligrapher_tools"
+      ],
+      "description": "长久钻研书籍与历史让你积累知识，对古老奥秘的好奇将你带离书房，走向世界。"
+    },
+    "sailor": {
+      "name": "水手",
+      "skills": ["acrobatics", "perception"],
+      "ability_options": ["str", "dex", "wis"],
+      "origin_feat_id": "tavern_brawler",
+      "tool_proficiencies": ["navigator_tools"],
+      "description": "你曾在船上生活和工作，熟悉甲板上的行动，也习惯风浪与港口。"
+    },
+    "scribe": {
+      "name": "抄写员",
+      "skills": ["investigation", "perception"],
+      "ability_options": ["dex", "int", "wis"],
+      "origin_feat_id": "skilled",
+      "tool_proficiencies": ["calligrapher_tools"],
+      "description": "你受训于保存知识的书写室，擅长整理文书、查找细节和准确记录。"
+    },
+    "soldier": {
+      "name": "士兵",
+      "skills": [
+        "athletics",
+        "intimidation"
+      ],
+      "ability_options": [
+        "str",
+        "dex",
+        "con"
+      ],
+      "origin_feat_id": "savage_attacker",
+      "tool_proficiencies": [
+        "gaming_set"
+      ],
+      "description": "军事训练教会你纪律、协作与战斗，你带着过去的经历，准备承担新的任务与挑战。"
+    },
+    "wayfarer": {
+      "name": "流浪者",
+      "skills": ["insight", "stealth"],
+      "ability_options": ["dex", "wis", "cha"],
+      "origin_feat_id": "lucky",
+      "tool_proficiencies": ["thieves_tools"],
+      "description": "你在街头长大，靠零工与机敏求生，却始终保有自尊和希望。"
+    }
+  },
+  "feats": {
+    "alert": "警觉",
+    "crafter": "巧匠",
+    "healer": "医疗师",
+    "lucky": "幸运",
+    "magic_initiate": "魔法学徒",
+    "magic_initiate_cleric": "魔法学徒（牧师）",
+    "magic_initiate_druid": "魔法学徒（德鲁伊）",
+    "magic_initiate_wizard": "魔法学徒（法师）",
+    "musician": "音乐家",
+    "savage_attacker": "凶蛮打击",
+    "skilled": "熟习",
+    "tavern_brawler": "酒馆斗殴者",
+    "tough": "健壮"
+  },
+  "skill_names": {
+    "acrobatics": "体操",
+    "animal_handling": "驯兽",
+    "arcana": "奥秘",
+    "athletics": "运动",
+    "deception": "欺瞒",
+    "history": "历史",
+    "insight": "洞悉",
+    "intimidation": "威吓",
+    "investigation": "调查",
+    "medicine": "医药",
+    "nature": "自然",
+    "perception": "察觉",
+    "performance": "表演",
+    "persuasion": "游说",
+    "religion": "宗教",
+    "sleight_of_hand": "巧手",
+    "stealth": "隐匿",
+    "survival": "求生"
+  },
+  "languages": {
+    "common": "通用语",
+    "common_sign": "通用手语",
+    "abyssal": "深渊语",
+    "celestial": "天界语",
+    "deep_speech": "深潜语",
+    "draconic": "龙语",
+    "dwarvish": "矮人语",
+    "druidic": "德鲁伊语",
+    "elvish": "精灵语",
+    "giant": "巨人语",
+    "gnomish": "侏儒语",
+    "goblin": "地精语",
+    "halfling": "半身人语",
+    "infernal": "炼狱语",
+    "orc": "兽人语",
+    "primordial": "原初语",
+    "sylvan": "森语",
+    "thieves_cant": "盗贼黑话",
+    "undercommon": "幽暗地域通用语"
+  },
+  "standard_languages": [
+    "common",
+    "common_sign",
+    "draconic",
+    "dwarvish",
+    "elvish",
+    "giant",
+    "gnomish",
+    "goblin",
+    "halfling",
+    "orc"
+  ],
+  "tools": {
+    "alchemists_supplies": "炼金工具",
+    "brewers_supplies": "酿酒工具",
+    "calligrapher_tools": "书法工具",
+    "carpenter_tools": "木匠工具",
+    "cartographer_tools": "制图工具",
+    "cobbler_tools": "鞋匠工具",
+    "cook_utensils": "厨师工具",
+    "forgery_kit": "文书伪造工具",
+    "glassblower_tools": "玻璃匠工具",
+    "herbalism_kit": "草药工具",
+    "jeweler_tools": "珠宝匠工具",
+    "leatherworker_tools": "皮匠工具",
+    "mason_tools": "石匠工具",
+    "navigator_tools": "领航工具",
+    "painter_supplies": "绘画工具",
+    "potter_tools": "陶工工具",
+    "smith_tools": "铁匠工具",
+    "tinker_tools": "修补工具",
+    "thieves_tools": "盗贼工具",
+    "weaver_tools": "织工工具",
+    "woodcarver_tools": "木雕工具",
+    "musical_instrument": "乐器",
+    "gaming_set": "赌具"
+  },
+  "feat_effects": {
+    "alert": [{"op": "add", "target": "initiative", "value": "proficiency"}],
+    "tough": [{"op": "add", "target": "hp", "value": 2, "per_level": true}]
+  },
+  "shield": {"name": "盾牌", "effects": [{"op": "add", "target": "ac", "value": 2, "when": {"shield_trained": true}}]},
+  "spells": {
+    "mage_armor": {"name": "法师护甲", "effects": [{"op": "ac_formula", "base": 13, "abilities": ["dex"], "when": {"armored": false}}]},
+    "shield": {"name": "护盾术", "effects": [{"op": "add", "target": "ac", "value": 5}]},
+    "longstrider": {"name": "大步奔行", "effects": [{"op": "add", "target": "speed", "value": 10}]},
+    "shield_of_faith": {"name": "信仰之盾", "effects": [{"op": "add", "target": "ac", "value": 2}]}
+  },
+  "equipment": {
+    "unarmored": {
+      "name": "无护甲",
+      "category": "none",
+      "base_ac": 10,
+      "dex_cap": null
+    },
+    "leather": {
+      "name": "皮甲",
+      "category": "light",
+      "base_ac": 11,
+      "dex_cap": null
+    },
+    "chain_shirt": {
+      "name": "链甲衫",
+      "category": "medium",
+      "base_ac": 13,
+      "dex_cap": 2
+    },
+    "scale_mail": {
+      "name": "鳞甲",
+      "category": "medium",
+      "base_ac": 14,
+      "dex_cap": 2
+    },
+    "chain_mail": {
+      "name": "链甲",
+      "category": "heavy",
+      "base_ac": 16,
+      "dex_cap": 0
+    }
+  }
+}
