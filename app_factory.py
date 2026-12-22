@@ -21,7 +21,7 @@ except ImportError:
     from pages import pages_bp
 
 
-FRONTEND_DIR = BASE_DIR.parent / "frontend"
+FRONTEND_DIR = BASE_DIR.parent / "Dungeon-walker-frontend"
 
 
 def create_app() -> Flask:

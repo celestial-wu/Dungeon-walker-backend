@@ -11,8 +11,10 @@ from pathlib import Path
 
 try:
     from .config import DEFAULT_DB_PATH
+    from .progression import EXPERIENCE_THRESHOLDS, experience_cap_for_level
 except ImportError:
     from config import DEFAULT_DB_PATH
+    from progression import EXPERIENCE_THRESHOLDS, experience_cap_for_level
 
 
 def utc_now() -> str:
@@ -55,6 +57,7 @@ def init_db(app) -> None:
                 name TEXT NOT NULL,
                 rule_set TEXT NOT NULL,
                 level INTEGER NOT NULL,
+                experience_points INTEGER NOT NULL DEFAULT 0,
                 species_id TEXT NOT NULL,
                 lineage_id TEXT,
                 class_id TEXT NOT NULL,
@@ -74,6 +77,23 @@ def init_db(app) -> None:
             """
         )
         columns = {row["name"] for row in connection.execute("PRAGMA table_info(characters)")}
+        if "experience_points" not in columns:
+            connection.execute("ALTER TABLE characters ADD COLUMN experience_points INTEGER NOT NULL DEFAULT 0")
+            for level, total in EXPERIENCE_THRESHOLDS.items():
+                connection.execute(
+                    "UPDATE characters SET experience_points = ? WHERE level = ?",
+                    (total, level),
+                )
+            connection.execute(
+                "UPDATE characters SET experience_points = ? WHERE level > ?",
+                (EXPERIENCE_THRESHOLDS[max(EXPERIENCE_THRESHOLDS)], max(EXPERIENCE_THRESHOLDS)),
+            )
+        maximum_experience = experience_cap_for_level()
+        if maximum_experience is not None:
+            connection.execute(
+                "UPDATE characters SET experience_points = ? WHERE experience_points > ?",
+                (maximum_experience, maximum_experience),
+            )
         if "request_payload_json" not in columns:
             connection.execute("ALTER TABLE characters ADD COLUMN request_payload_json TEXT")
         if "alignment" in columns:

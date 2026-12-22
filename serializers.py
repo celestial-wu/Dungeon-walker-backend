@@ -8,13 +8,16 @@ from typing import Any
 
 try:
     from .config import CATALOG
+    from .progression import experience_progress
 except ImportError:
     from config import CATALOG
+    from progression import experience_progress
 
 
 def serialize_character(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"], "owner_id": row["owner_id"], "name": row["name"], "rule_set": row["rule_set"], "level": row["level"],
+        "experience_points": row["experience_points"], "experience": experience_progress(row["experience_points"]),
         "species_id": row["species_id"], "lineage_id": row["lineage_id"], "class_id": row["class_id"], "subclass_id": row["subclass_id"],
         "background_id": row["background_id"],
         "base_ability_scores": json.loads(row["base_ability_scores_json"]), "final_ability_scores": json.loads(row["final_ability_scores_json"]),

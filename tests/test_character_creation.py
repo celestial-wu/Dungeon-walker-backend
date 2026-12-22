@@ -5,12 +5,15 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 IMPORT_DB = tempfile.TemporaryDirectory()
 os.environ["DUNGEON_DB_PATH"] = str(Path(IMPORT_DB.name) / "import.sqlite3")
 try:
     from backend import main
+    from backend.progression import experience_cap_for_level, experience_progress, level_for_experience
+    from backend.progression_service import award_experience
 finally:
     os.environ.pop("DUNGEON_DB_PATH", None)
 
@@ -265,6 +268,88 @@ class CharacterCreationTest(unittest.TestCase):
         self.assertEqual(other.get(path).location, "/login?next=" + path)
         other.post("/api/v1/auth/register", json={"username": "other", "password": "test-pass"})
         self.assertEqual(other.get(path).location, "/characters")
+
+    def test_experience_awards_persist_and_automatically_level_up_to_cap(self):
+        self.client.post("/api/v1/auth/register", json={"username": "owner", "password": "test-pass"})
+        character = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        self.assertEqual(character["experience_points"], 0)
+        self.assertEqual(character["experience"]["remaining"], 300)
+
+        def award(amount):
+            with closing(main.connect_db()) as connection:
+                return award_experience(connection, character["id"], amount)
+
+        at_299 = award(299)
+        self.assertEqual((at_299["experience_points"], at_299["level"]), (299, 1))
+        self.assertEqual(at_299["experience"]["next_level_total"], 300)
+
+        at_300 = award(1)
+        self.assertEqual((at_300["experience_points"], at_300["level"]), (300, 2))
+        self.assertEqual(at_300["derived"]["hit_points"]["maximum"], 20)
+        self.assertEqual(at_300["derived"]["hit_points"]["current"], 20)
+
+        at_900 = award(600)
+        self.assertEqual((at_900["experience_points"], at_900["level"]), (900, 3))
+        self.assertTrue(at_900["experience"]["at_level_cap"])
+        self.assertEqual(at_900["derived"]["hit_points"]["maximum"], 28)
+        self.assertEqual(self.client.get("/api/v1/characters/" + character["id"]).json["character"], at_900)
+
+        below_experience_cap = award(1799)
+        self.assertEqual((below_experience_cap["experience_points"], below_experience_cap["level"]), (2699, 3))
+        self.assertEqual(below_experience_cap["experience"]["remaining_to_experience_cap"], 0)
+        self.assertTrue(below_experience_cap["experience"]["at_experience_cap"])
+        beyond_cap = award(250)
+        self.assertEqual((beyond_cap["experience_points"], beyond_cap["level"]), (2699, 3))
+        self.assertTrue(beyond_cap["experience"]["at_level_cap"])
+        capped_page = self.client.get("/game/" + character["id"]).get_data(as_text=True)
+        self.assertIn("2699 / 2699", capped_page)
+        self.assertIn("等级和经验均已达到当前上限", capped_page)
+
+    def test_experience_display_and_awards_stay_server_side(self):
+        character = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        path = f"/api/v1/characters/{character['id']}/experience"
+        self.assertEqual(self.client.post(path, json={"amount": 300}).status_code, 404)
+
+        self.client.post("/api/v1/auth/register", json={"username": "owner", "password": "test-pass"})
+        character = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        path = f"/api/v1/characters/{character['id']}/experience"
+        for amount in (0, -1, True, 1.5, "300"):
+            with self.subTest(amount=amount), closing(main.connect_db()) as connection:
+                with self.assertRaises(ValueError):
+                    award_experience(connection, character["id"], amount)
+
+        with closing(main.connect_db()) as connection:
+            award_experience(connection, character["id"], 300)
+        page = self.client.get("/game/" + character["id"]).get_data(as_text=True)
+        self.assertIn("300 / 900", page)
+        self.assertIn('class="slot-xp" value="300" max="900"', page)
+
+        other = main.app.test_client()
+        other.post("/api/v1/auth/register", json={"username": "other", "password": "test-pass"})
+        self.assertEqual(other.post(path, json={"amount": 300}).status_code, 404)
+
+    def test_experience_thresholds_and_cap_extension_to_level_twelve(self):
+        self.assertEqual(experience_cap_for_level(), 2699)
+        self.assertEqual(level_for_experience(2699), 3)
+        self.assertEqual(level_for_experience(2700, max_level=12), 4)
+        self.assertEqual(experience_cap_for_level(12), None)
+        capped = experience_progress(2699)
+        self.assertEqual((capped["level"], capped["remaining_to_experience_cap"]), (3, 0))
+        with self.assertRaises(ValueError):
+            experience_cap_for_level(True)
+
+    def test_experience_migration_backfills_existing_levels(self):
+        self.client.post("/api/v1/auth/register", json={"username": "owner", "password": "test-pass"})
+        character = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        with sqlite3.connect(self.path) as connection:
+            connection.execute("UPDATE characters SET level = 2 WHERE id = ?", (character["id"],))
+            connection.execute("ALTER TABLE characters DROP COLUMN experience_points")
+
+        main.init_db()
+        saved = self.client.get("/api/v1/characters/" + character["id"]).json["character"]
+        self.assertEqual(saved["experience_points"], 300)
+        with sqlite3.connect(self.path) as connection:
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_delete_character_releases_slot_and_updates_pages(self):
         self.client.post("/api/v1/auth/register", json={"username": "player1", "password": "test-pass"})

@@ -8,9 +8,11 @@ from typing import Any
 try:
     from .config import ABILITY_KEYS, ABILITY_NAMES, CATALOG, STANDARD_LANGUAGE_IDS
     from .effects import collect_effects
+    from .progression import MAX_CHARACTER_LEVEL
 except ImportError:
     from config import ABILITY_KEYS, ABILITY_NAMES, CATALOG, STANDARD_LANGUAGE_IDS
     from effects import collect_effects
+    from progression import MAX_CHARACTER_LEVEL
 
 
 def ability_modifier(score: int) -> int:
@@ -286,7 +288,12 @@ def calculate_derived(
     saving_throws = {key: modifiers[key] + (proficiency if key in class_data.get("saving_throws", []) else 0) for key in ABILITY_KEYS}
     constitution = modifiers["con"]
     hit_die = class_data.get("hit_die")
-    hp = max(1, hit_die + constitution + bonuses["hp"]) if hit_die else None
+    if hit_die:
+        first_level_hp = max(1, hit_die + constitution)
+        later_level_hp = max(1, hit_die // 2 + 1 + constitution)
+        hp = first_level_hp + (level - 1) * later_level_hp + bonuses["hp"]
+    else:
+        hp = None
     armor_id = equipment["armor_id"]
     armor = CATALOG["equipment"][armor_id]
     trace = {
@@ -297,7 +304,10 @@ def calculate_derived(
         "skills": skill_traces,
     }
     if hit_die:
-        trace["hit_points"] = effects.trace("hp", f"{class_data['name']} d{hit_die} 最大值 {hit_die} + 体质调整值 {constitution}")
+        hp_formula = f"{class_data['name']} d{hit_die} 最大值 {hit_die} + 体质调整值 {constitution}"
+        if level > 1:
+            hp_formula += f" + 后续 {level - 1} 级固定值 {later_level_hp} × {level - 1}"
+        trace["hit_points"] = effects.trace("hp", hp_formula)
     derived: dict[str, Any] = {
         "proficiency_bonus": proficiency,
         "ability_modifiers": modifiers,
@@ -334,13 +344,14 @@ def calculate_derived(
 
 
 def recalculate_stats(character: dict, *, equipment: dict | None = None, active_spells=()) -> dict:
-    """Evaluate a saved level-one character against the current catalog, without writing.
+    """Evaluate a saved character against the current catalog, without writing.
 
     Equipment and already-active spells come from the game, never a creation request.
     Always start with the original choices so removing an effect reverses its benefits.
     """
-    if character["level"] != 1 or character["rule_set"] != "2024":
-        raise ValueError("当前仅支持重算 2024 规则的 1 级角色")
+    if (type(character.get("level")) is not int or not 1 <= character["level"] <= MAX_CHARACTER_LEVEL
+            or character["rule_set"] != "2024"):
+        raise ValueError(f"当前仅支持重算 2024 规则的 1 到 {MAX_CHARACTER_LEVEL} 级角色")
     cls = CATALOG["classes"][character["class_id"]]
     bg = CATALOG["backgrounds"][character["background_id"]]
     species = CATALOG["species"][character["species_id"]]
