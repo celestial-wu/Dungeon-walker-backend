@@ -11,9 +11,9 @@ from pathlib import Path
 IMPORT_DB = tempfile.TemporaryDirectory()
 os.environ["DUNGEON_DB_PATH"] = str(Path(IMPORT_DB.name) / "import.sqlite3")
 try:
-    from backend import main
-    from backend.progression import experience_cap_for_level, experience_progress, level_for_experience
-    from backend.progression_service import award_experience
+    import main
+    from progression import experience_cap_for_level, experience_progress, level_for_experience
+    from progression_service import award_experience
 finally:
     os.environ.pop("DUNGEON_DB_PATH", None)
 

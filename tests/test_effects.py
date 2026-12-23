@@ -3,10 +3,10 @@
 from copy import deepcopy
 import unittest
 
-from backend.character_rules import calculate_derived, preview_character, recalculate_stats, validate_and_build
-from backend.config import CATALOG
-from backend.effects import damage_after_resistance
-from backend.tests.test_character_creation import valid_payload
+from character_rules import calculate_derived, preview_character, recalculate_stats, validate_and_build
+from config import CATALOG
+from effects import damage_after_resistance
+from test_character_creation import valid_payload
 
 
 def monk_draft():
