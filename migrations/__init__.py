@@ -12,6 +12,7 @@ MIGRATION_MODULES = (
     "migrations.002_game_states",
     "migrations.003_game_action_infrastructure",
     "migrations.004_inventory_stacks",
+    "migrations.005_currency_wallets",
 )
 
 

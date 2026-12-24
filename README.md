@@ -23,6 +23,8 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - app_factory.py：创建 Flask 应用、注册蓝图并初始化数据库。
 - config.py：路径、常量和规则目录。
 - db.py：SQLite 连接与表结构初始化。
+- game_routes.py：登录保护下的冒险状态与动作 API。
+- currency_service.py：事务内钱包初始化、货币变动与账本幂等记录。
 - character_rules.py：角色校验、属性计算和服务端规则。
 - auth.py：登录会话、注册登录接口和登录保护装饰器。
 - pages.py：登录页、角色栏位页、创建页和冒险界面。
@@ -42,6 +44,10 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - POST /api/v1/characters：校验并创建角色。请求使用 application/json；前端会发送 Idempotency-Key，以便安全重试。
 - GET /api/v1/characters/<id>：读取已创建角色。
 - `DELETE /api/v1/characters/<id>` 仅允许已登录用户永久删除自己的角色。成功返回 204 并释放栏位，未登录返回 401，角色不存在或不属于当前用户时返回 404。
+- `GET /api/v1/game/<character_id>/state` 返回冒险状态、背包和日志，状态内的 `currency.copper_total` 是服务端保存的铜币整数余额。
+- `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
+
+货币钱包目前以 0 铜币惰性初始化。`currency_service.py` 提供要求调用方处于写事务内的余额变更和账本幂等记录，尚未连接探索奖励、商店消费等动作；初始资产与经济规则确认后再接入。
 
 ## 创建角色请求
 

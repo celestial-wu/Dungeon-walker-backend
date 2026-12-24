@@ -54,7 +54,7 @@ def serialize_log(row: sqlite3.Row) -> dict:
     }
 
 
-def serialize_game_state(character, state: sqlite3.Row, inventory=()) -> dict:
+def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_copper: int = 0) -> dict:
     derived = json.loads(character["derived_stats_json"])
     maximum = int((derived.get("hit_points") or {}).get("maximum", state["hp_current"]))
     return {
@@ -71,6 +71,7 @@ def serialize_game_state(character, state: sqlite3.Row, inventory=()) -> dict:
             "temporary": state["hp_temporary"],
         },
         "injuries": state["injuries"],
+        "currency": {"copper_total": currency_copper},
         "tactic_id": state["tactic_id"],
         "location": {
             "id": state["current_location_id"],

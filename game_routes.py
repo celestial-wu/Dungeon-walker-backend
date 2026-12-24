@@ -9,6 +9,7 @@ from flask import Blueprint, current_app, jsonify, request, session
 try:
     from .auth import login_required
     from .csrf import csrf_is_valid, csrf_token
+    from .currency_service import ensure_wallet
     from .db import connect_db
     from .game_service import GameActionError, execute_action
     from .game_state import ensure_game_state, load_owned_character, serialize_game_state, serialize_log
@@ -16,6 +17,7 @@ try:
 except ImportError:
     from auth import login_required
     from csrf import csrf_is_valid, csrf_token
+    from currency_service import ensure_wallet
     from db import connect_db
     from game_service import GameActionError, execute_action
     from game_state import ensure_game_state, load_owned_character, serialize_game_state, serialize_log
@@ -42,6 +44,7 @@ def get_game_state(character_id: str):
             connection.rollback()
             return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
         state = ensure_game_state(connection, character)
+        currency_copper = ensure_wallet(connection, character_id)
         inventory = connection.execute(
             """
             SELECT id, container_id, item_id, quantity, slot_index, metadata_json
@@ -65,7 +68,7 @@ def get_game_state(character_id: str):
     next_cursor = serialized_logs[-1]["id"] if serialized_logs else log_after
     return jsonify({
         "csrf_token": csrf_token(),
-        "state": serialize_game_state(character, state, inventory),
+        "state": serialize_game_state(character, state, inventory, currency_copper),
         "logs": serialized_logs,
         "next_log_cursor": next_cursor,
     })
