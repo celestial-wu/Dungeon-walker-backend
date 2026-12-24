@@ -36,7 +36,7 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005"])
+        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006"])
         self.assertTrue(
             {
                 "users",

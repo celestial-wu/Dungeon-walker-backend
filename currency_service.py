@@ -116,6 +116,9 @@ def apply_currency_delta(
     now = utc_now()
     if wallet is None:
         ensure_wallet(connection, character_id)
+    sequence = connection.execute(
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM currency_ledger"
+    ).fetchone()[0]
     connection.execute(
         """
         UPDATE character_wallets
@@ -127,9 +130,9 @@ def apply_currency_delta(
     connection.execute(
         """
         INSERT INTO currency_ledger
-        (id, character_id, action_event_id, delta_copper, balance_after, reason_code, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        (id, character_id, action_event_id, delta_copper, balance_after, reason_code, created_at, sequence)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (str(uuid.uuid4()), character_id, action_event_id, delta_copper, next_balance, reason_code, now),
+        (str(uuid.uuid4()), character_id, action_event_id, delta_copper, next_balance, reason_code, now, sequence),
     )
     return next_balance

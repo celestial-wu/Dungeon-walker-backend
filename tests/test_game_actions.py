@@ -5,7 +5,9 @@ from __future__ import annotations
 import sqlite3
 import math
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -81,6 +83,82 @@ class GameActionTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.json["error"]["code"], "CSRF_FAILED")
+
+    def test_state_requires_login_and_owner_before_initializing(self):
+        anonymous = main.app.test_client().get(
+            f"/api/v1/game/{self.character_id}/state"
+        )
+        self.assertEqual(anonymous.status_code, 401)
+        self.assertEqual(anonymous.json["error"]["code"], "AUTH_REQUIRED")
+
+        other_client = main.app.test_client()
+        registration = other_client.post(
+            "/api/v1/auth/register",
+            json={"username": "other_adventurer", "password": "test-pass"},
+        )
+        self.assertEqual(registration.status_code, 201, registration.json)
+        forbidden = other_client.get(
+            f"/api/v1/game/{self.character_id}/state"
+        )
+        self.assertEqual(forbidden.status_code, 404)
+        self.assertEqual(forbidden.json["error"]["code"], "CHARACTER_NOT_FOUND")
+
+        with sqlite3.connect(self.path) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM game_states WHERE character_id = ?",
+                    (self.character_id,),
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM character_wallets WHERE character_id = ?",
+                    (self.character_id,),
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_concurrent_first_state_reads_create_one_state_and_wallet(self):
+        barrier = threading.Barrier(2)
+
+        def read_state_concurrently():
+            client = main.app.test_client()
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"username": "adventurer", "password": "test-pass"},
+            )
+            if login.status_code != 200:
+                return login.status_code, login.json
+            barrier.wait(timeout=5)
+            response = client.get(
+                f"/api/v1/game/{self.character_id}/state"
+            )
+            return response.status_code, response.json
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: read_state_concurrently(), range(2)))
+
+        for status, body in results:
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body["state"]["version"], 1)
+            self.assertEqual(body["state"]["currency"]["copper_total"], 0)
+
+        with sqlite3.connect(self.path) as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM game_states WHERE character_id = ?",
+                    (self.character_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM character_wallets WHERE character_id = ?",
+                    (self.character_id,),
+                ).fetchone()[0],
+                1,
+            )
 
     def test_action_is_idempotent_and_writes_one_log(self):
         state = self.get_state()
@@ -173,6 +251,104 @@ class GameActionTest(unittest.TestCase):
         refreshed = self.get_state()
         self.assertEqual(refreshed["state"]["version"], 1)
         self.assertEqual([stack["id"] for stack in refreshed["state"]["inventory"]], ["stack-owned"])
+        self.assertEqual(refreshed["logs"], [])
+
+    def test_inventory_drop_supports_partial_and_full_stack_removal_idempotently(self):
+        initial = self.get_state()
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                """
+                INSERT INTO inventory_stacks
+                (id, character_id, container_id, item_id, quantity, slot_index, created_at, updated_at)
+                VALUES (?, ?, 'inventory', ?, ?, ?, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')
+                """,
+                ("stack-drop", self.character_id, "trail-ration", 3, 4),
+            )
+
+        body = {
+            "action": "inventory.drop",
+            "expected_state_version": initial["state"]["version"],
+            "payload": {"stack_id": "stack-drop", "quantity": 1},
+        }
+        first = self.post_action(body, "inventory-drop-1", initial["csrf_token"])
+        replay = self.post_action(body, "inventory-drop-1", initial["csrf_token"])
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(replay.status_code, 200, replay.json)
+        self.assertEqual(replay.json, first.json)
+        self.assertEqual(first.json["state_version"], 2)
+        self.assertEqual(first.json["result"]["quantity_dropped"], 1)
+        self.assertEqual(first.json["result"]["quantity_remaining"], 2)
+        self.assertFalse(first.json["result"]["stack_removed"])
+
+        current = self.get_state()
+        self.assertEqual(current["state"]["inventory"][0]["quantity"], 2)
+        self.assertEqual(len(current["logs"]), 1)
+
+        removed = self.post_action(
+            {
+                "action": "inventory.drop",
+                "expected_state_version": current["state"]["version"],
+                "payload": {"stack_id": "stack-drop", "quantity": 2},
+            },
+            "inventory-drop-2",
+            current["csrf_token"],
+        )
+        self.assertEqual(removed.status_code, 200, removed.json)
+        self.assertTrue(removed.json["result"]["stack_removed"])
+        self.assertEqual(removed.json["state_version"], 3)
+        self.assertEqual(self.get_state()["state"]["inventory"], [])
+
+    def test_inventory_drop_rejects_invalid_quantity_or_missing_stack_without_writes(self):
+        initial = self.get_state()
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                """
+                INSERT INTO inventory_stacks
+                (id, character_id, container_id, item_id, quantity, created_at, updated_at)
+                VALUES (?, ?, 'inventory', ?, ?, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')
+                """,
+                ("stack-drop-invalid", self.character_id, "field-notes", 2),
+            )
+
+        cases = [
+            (
+                {"stack_id": "stack-drop-invalid", "quantity": 0},
+                "VALIDATION_FAILED",
+            ),
+            (
+                {"stack_id": "stack-drop-invalid", "quantity": True},
+                "VALIDATION_FAILED",
+            ),
+            (
+                {"stack_id": "stack-drop-invalid", "quantity": 3},
+                "INSUFFICIENT_ITEMS",
+            ),
+            (
+                {"stack_id": "missing-stack", "quantity": 1},
+                "CONTENT_NOT_FOUND",
+            ),
+            (
+                {"stack_id": "stack-drop-invalid", "quantity": 1, "item_id": "forged"},
+                "VALIDATION_FAILED",
+            ),
+        ]
+        for index, (payload, error_code) in enumerate(cases):
+            with self.subTest(payload=payload):
+                response = self.post_action(
+                    {
+                        "action": "inventory.drop",
+                        "expected_state_version": initial["state"]["version"],
+                        "payload": payload,
+                    },
+                    f"inventory-drop-invalid-{index}",
+                    initial["csrf_token"],
+                )
+                self.assertEqual(response.status_code, 422 if error_code != "CONTENT_NOT_FOUND" else 404)
+                self.assertEqual(response.json["error"]["code"], error_code)
+
+        refreshed = self.get_state()
+        self.assertEqual(refreshed["state"]["version"], 1)
+        self.assertEqual(refreshed["state"]["inventory"][0]["quantity"], 2)
         self.assertEqual(refreshed["logs"], [])
 
     def test_inventory_stack_quantity_must_be_positive(self):

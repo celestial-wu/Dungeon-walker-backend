@@ -31,6 +31,7 @@ def get_db_path() -> Path:
 def connect_db(app) -> sqlite3.Connection:
     connection = sqlite3.connect(app.config.get("DATABASE", str(get_db_path())))
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 

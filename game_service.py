@@ -150,6 +150,83 @@ def _execute_inventory_sort(connection: sqlite3.Connection, state: sqlite3.Row, 
     return {"stack_ids": requested_ids}
 
 
+def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, payload: dict) -> dict:
+    allowed_fields = {"stack_id", "quantity"}
+    unknown_fields = sorted(set(payload) - allowed_fields)
+    if unknown_fields:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "丢弃请求包含不支持的字段",
+            422,
+            [{"field": f"payload.{field}", "message": "字段不允许由客户端提交"} for field in unknown_fields],
+        )
+
+    stack_id = payload.get("stack_id")
+    if not isinstance(stack_id, str) or not stack_id.strip() or len(stack_id) > 128:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "必须提供有效的物品堆叠 ID",
+            422,
+            [{"field": "payload.stack_id", "message": "必须是 1 到 128 字符的字符串"}],
+        )
+    quantity = payload.get("quantity")
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "丢弃数量必须是正整数",
+            422,
+            [{"field": "payload.quantity", "message": "必须是大于 0 的整数"}],
+        )
+
+    stack = connection.execute(
+        """
+        SELECT id, item_id, quantity, metadata_json
+        FROM inventory_stacks
+        WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+        """,
+        (stack_id, state["character_id"]),
+    ).fetchone()
+    if stack is None:
+        raise GameActionError("CONTENT_NOT_FOUND", "背包物品堆叠不存在", 404)
+    if quantity > stack["quantity"]:
+        raise GameActionError("INSUFFICIENT_ITEMS", "背包物品数量不足", 422)
+
+    remaining = stack["quantity"] - quantity
+    if remaining:
+        connection.execute(
+            """
+            UPDATE inventory_stacks
+            SET quantity = ?, updated_at = ?
+            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+            """,
+            (remaining, utc_now(), stack_id, state["character_id"]),
+        )
+    else:
+        connection.execute(
+            """
+            DELETE FROM inventory_stacks
+            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+            """,
+            (stack_id, state["character_id"]),
+        )
+
+    connection.execute(
+        """
+        UPDATE game_states
+        SET state_version = state_version + 1, updated_at = ?
+        WHERE character_id = ?
+        """,
+        (utc_now(), state["character_id"]),
+    )
+    return {
+        "stack_id": stack_id,
+        "item_id": stack["item_id"],
+        "quantity_dropped": quantity,
+        "quantity_remaining": remaining,
+        "stack_removed": remaining == 0,
+    }
+
+
 def _execute_rest(connection: sqlite3.Connection, state: dict, payload: dict) -> dict:
     kind = payload.get("kind")
     if kind not in REST_RULES:
@@ -355,6 +432,7 @@ def _write_action_log(connection: sqlite3.Connection, character_id: str, state: 
         "tactic.set": "战术倾向已调整。",
         "rest.start": "你完成了休息，状态已经恢复。",
         "inventory.sort": "你整理了背包中的物品顺序。",
+        "inventory.drop": "你丢弃了背包中的物品。",
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
@@ -414,6 +492,8 @@ def execute_action(
             result = _execute_tactic_set(connection, state, action_payload)
         elif action == "inventory.sort":
             result = _execute_inventory_sort(connection, state, action_payload)
+        elif action == "inventory.drop":
+            result = _execute_inventory_drop(connection, state, action_payload)
         elif action == "rest.start":
             result = _execute_rest(connection, state, action_payload)
         elif action == "travel.move":

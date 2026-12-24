@@ -74,6 +74,69 @@ def get_game_state(character_id: str):
     })
 
 
+@game_api_bp.get("/api/v1/game/<character_id>/currency-ledger")
+@login_required
+def get_currency_ledger(character_id: str):
+    try:
+        limit = int(request.args.get("limit", "50"))
+    except ValueError:
+        return error_response("VALIDATION_FAILED", "流水数量必须是整数", 422)
+    if limit < 1 or limit > 100:
+        return error_response("VALIDATION_FAILED", "流水数量必须在 1 到 100 之间", 422)
+
+    before = request.args.get("before")
+    if before is not None and (not before.strip() or len(before) > 128):
+        return error_response("VALIDATION_FAILED", "流水游标无效", 422)
+
+    with closing(connect_db(current_app)) as connection:
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if not character:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+
+        cursor_clause = ""
+        parameters: list[object] = [character_id]
+        if before is not None:
+            anchor = connection.execute(
+                """
+                SELECT sequence FROM currency_ledger
+                WHERE character_id = ? AND id = ?
+                """,
+                (character_id, before),
+            ).fetchone()
+            if anchor is None:
+                return error_response("VALIDATION_FAILED", "流水游标无效", 422)
+            cursor_clause = "AND sequence < ?"
+            parameters.append(anchor["sequence"])
+        parameters.append(limit + 1)
+        rows = connection.execute(
+            f"""
+            SELECT id, delta_copper, balance_after, reason_code, created_at
+            FROM currency_ledger
+            WHERE character_id = ? {cursor_clause}
+            ORDER BY sequence DESC
+            LIMIT ?
+            """,
+            parameters,
+        ).fetchall()
+
+    has_more = len(rows) > limit
+    entries = [
+        {
+            "id": row["id"],
+            "delta_copper": row["delta_copper"],
+            "balance_after": row["balance_after"],
+            "reason_code": row["reason_code"],
+            "created_at": row["created_at"],
+        }
+        for row in rows[:limit]
+    ]
+    return jsonify({
+        "entries": entries,
+        "has_more": has_more,
+        "next_cursor": entries[-1]["id"] if has_more and entries else None,
+    })
+
+
 @game_api_bp.post("/api/v1/game/<character_id>/actions")
 @login_required
 def game_action(character_id: str):

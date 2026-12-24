@@ -45,9 +45,14 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - GET /api/v1/characters/<id>：读取已创建角色。
 - `DELETE /api/v1/characters/<id>` 仅允许已登录用户永久删除自己的角色。成功返回 204 并释放栏位，未登录返回 401，角色不存在或不属于当前用户时返回 404。
 - `GET /api/v1/game/<character_id>/state` 返回冒险状态、背包和日志，状态内的 `currency.copper_total` 是服务端保存的铜币整数余额。
+- `GET /api/v1/game/<character_id>/currency-ledger` 读取角色自己的货币流水，使用 `limit`（默认 50，最大 100）和 `before` 游标向更早记录翻页。
 - `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
 
+冒险动作目前包括 `inventory.drop`。请求体使用 `payload.stack_id` 和正整数 `payload.quantity`，服务端只允许丢弃当前角色背包中的堆叠，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
+
 货币钱包目前以 0 铜币惰性初始化。`currency_service.py` 提供要求调用方处于写事务内的余额变更和账本幂等记录，尚未连接探索奖励、商店消费等动作；初始资产与经济规则确认后再接入。
+
+SQLite 连接启用外键约束，并设置 5 秒写锁等待时间。首次读取冒险状态会在写事务中幂等创建状态和钱包。
 
 ## 创建角色请求
 
