@@ -77,7 +77,14 @@ def game_action(character_id: str):
         return error_response("VALIDATION_FAILED", "必须提供 1 到 128 字符的 Idempotency-Key", 422)
     try:
         with closing(connect_db(current_app)) as connection:
-            response = execute_action(connection, character_id, session["user_id"], payload, idempotency_key.strip())
+            response = execute_action(
+                connection,
+                character_id,
+                session["user_id"],
+                payload,
+                idempotency_key.strip(),
+                random_source=current_app.config.get("GAME_RANDOM_SOURCE"),
+            )
         return jsonify(response)
     except GameActionError as error:
         return error_response(error.code, error.message, error.status, error.fields)

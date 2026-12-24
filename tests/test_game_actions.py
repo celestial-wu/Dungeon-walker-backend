@@ -6,8 +6,11 @@ import sqlite3
 import math
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
+import game_service
 import main
 
 
@@ -38,6 +41,7 @@ class GameActionTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.old_database = main.app.config["DATABASE"]
+        self.old_random_source = main.app.config.get("GAME_RANDOM_SOURCE")
         self.path = Path(self.directory.name) / "game-actions.sqlite3"
         main.app.config.update(TESTING=True, DATABASE=str(self.path))
         main.init_db()
@@ -48,6 +52,10 @@ class GameActionTest(unittest.TestCase):
 
     def tearDown(self):
         main.app.config["DATABASE"] = self.old_database
+        if self.old_random_source is None:
+            main.app.config.pop("GAME_RANDOM_SOURCE", None)
+        else:
+            main.app.config["GAME_RANDOM_SOURCE"] = self.old_random_source
         self.directory.cleanup()
 
     def get_state(self):
@@ -217,6 +225,152 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(locked.status_code, 409)
         self.assertEqual(locked.json["error"]["code"], "ACTION_NOT_ALLOWED")
         self.assertEqual(self.get_state()["state"]["version"], 1)
+
+    def test_exploration_settles_server_result_hp_injuries_experience_and_log(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.6
+        state = self.get_state()
+        maximum = state["state"]["hp"]["maximum"]
+        response = self.post_action(
+            {
+                "action": "exploration.start",
+                "expected_state_version": state["state"]["version"],
+                "payload": {"location_id": "camp"},
+            },
+            "exploration-hazard-1",
+            state["csrf_token"],
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        result = response.json["result"]
+        self.assertEqual(result["result_id"], "minor_hazard")
+        self.assertEqual(result["experience_awarded"], 20)
+        self.assertEqual(result["hp_before"], maximum)
+        self.assertEqual(result["hp_after"], maximum - 2)
+        self.assertEqual(result["damage_taken"], 2)
+        self.assertEqual(result["hp_lost"], 2)
+        self.assertEqual(result["injuries_after"], 1)
+        self.assertEqual(response.json["state_version"], 2)
+
+        current = self.get_state()
+        self.assertEqual(current["state"]["character"]["experience_points"], 20)
+        self.assertEqual(current["state"]["hp"]["current"], maximum - 2)
+        self.assertEqual(current["state"]["injuries"], 1)
+        self.assertEqual(len(current["logs"]), 1)
+        self.assertEqual(current["logs"][0]["detail"]["result_id"], "minor_hazard")
+
+    def test_exploration_rejects_client_authored_settlement_fields(self):
+        state = self.get_state()
+        response = self.post_action(
+            {
+                "action": "exploration.start",
+                "expected_state_version": state["state"]["version"],
+                "payload": {"location_id": "camp", "experience": 999, "damage": 0},
+            },
+            "exploration-forged-1",
+            state["csrf_token"],
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json["error"]["code"], "VALIDATION_FAILED")
+        self.assertEqual(self.get_state()["state"]["version"], 1)
+
+    def test_exploration_idempotency_replays_random_result_without_second_reward(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.6
+        state = self.get_state()
+        body = {
+            "action": "exploration.start",
+            "expected_state_version": state["state"]["version"],
+            "payload": {"location_id": "camp"},
+        }
+        first = self.post_action(body, "exploration-replay-1", state["csrf_token"])
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        replay = self.post_action(body, "exploration-replay-1", state["csrf_token"])
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(replay.status_code, 200, replay.json)
+        self.assertEqual(replay.json, first.json)
+
+        current = self.get_state()
+        self.assertEqual(current["state"]["character"]["experience_points"], 20)
+        self.assertEqual(current["state"]["version"], 2)
+        self.assertEqual(len(current["logs"]), 1)
+
+    def test_exploration_rolls_back_when_experience_award_fails(self):
+        self.get_state()
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.6
+        with closing(main.connect_db()) as connection:
+            owner_id = connection.execute(
+                "SELECT owner_id FROM characters WHERE id = ?", (self.character_id,)
+            ).fetchone()[0]
+
+            def broken_award(db_connection, character_id, amount, *, manage_transaction=True):
+                db_connection.execute(
+                    "UPDATE characters SET experience_points = 999 WHERE id = ?",
+                    (character_id,),
+                )
+                raise RuntimeError("forced award failure")
+
+            with patch.object(game_service, "award_experience", side_effect=broken_award):
+                with self.assertRaises(RuntimeError):
+                    game_service.execute_action(
+                        connection,
+                        self.character_id,
+                        owner_id,
+                        {
+                            "action": "exploration.start",
+                            "expected_state_version": 1,
+                            "payload": {"location_id": "camp"},
+                        },
+                        "exploration-rollback-1",
+                        random_source=lambda: 0.6,
+                    )
+
+            self.assertEqual(
+                connection.execute(
+                    "SELECT experience_points FROM characters WHERE id = ?", (self.character_id,)
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT state_version FROM game_states WHERE character_id = ?", (self.character_id,)
+                ).fetchone()[0],
+                1,
+            )
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_logs").fetchone()[0], 0)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_action_requests").fetchone()[0], 0)
+
+    def test_exploration_applies_hp_maximum_gain_before_damage_on_level_up(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.6
+        initial = self.get_state()
+        old_maximum = initial["state"]["hp"]["maximum"]
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                "UPDATE characters SET experience_points = 290 WHERE id = ?",
+                (self.character_id,),
+            )
+            connection.execute(
+                "UPDATE game_states SET hp_current = ? WHERE character_id = ?",
+                (old_maximum - 3, self.character_id),
+            )
+
+        state = self.get_state()
+        response = self.post_action(
+            {
+                "action": "exploration.start",
+                "expected_state_version": state["state"]["version"],
+                "payload": {"location_id": "camp"},
+            },
+            "exploration-level-up-1",
+            state["csrf_token"],
+        )
+        self.assertEqual(response.status_code, 200, response.json)
+        result = response.json["result"]
+        self.assertEqual(result["experience_awarded"], 20)
+        self.assertEqual(result["hp_maximum_before"], old_maximum)
+        self.assertEqual(result["hp_maximum_after"], 20)
+        self.assertEqual(result["hp_after"], old_maximum - 3 + 8 - 2)
+        self.assertEqual(result["damage_taken"], 2)
+        self.assertEqual(result["hp_gained_from_level"], 8)
+        self.assertEqual(result["hp_lost"], 0)
+        self.assertEqual(self.get_state()["state"]["character"]["level"], 2)
 
 
 if __name__ == "__main__":

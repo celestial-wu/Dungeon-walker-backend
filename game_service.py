@@ -5,12 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import secrets
 import sqlite3
 import uuid
 
 try:
     from .db import utc_now
     from .game_catalog import (
+        EXPLORATION_ALLOWED_LOCATION_IDS,
+        EXPLORATION_RULES,
+        MAX_INJURIES,
         REST_ALLOWED_LOCATION_IDS,
         REST_RULES,
         TIME_OF_DAY_NEXT,
@@ -19,10 +23,12 @@ try:
         TRAVEL_RULES,
     )
     from .game_state import ensure_game_state, load_owned_character, state_with_hp_maximum
+    from .progression_service import award_experience
 except ImportError:
     from db import utc_now
-    from game_catalog import REST_ALLOWED_LOCATION_IDS, REST_RULES, TIME_OF_DAY_NEXT, TRAVEL_LOCATIONS, TRAVEL_ROUTES, TRAVEL_RULES
+    from game_catalog import EXPLORATION_ALLOWED_LOCATION_IDS, EXPLORATION_RULES, MAX_INJURIES, REST_ALLOWED_LOCATION_IDS, REST_RULES, TIME_OF_DAY_NEXT, TRAVEL_LOCATIONS, TRAVEL_ROUTES, TRAVEL_RULES
     from game_state import ensure_game_state, load_owned_character, state_with_hp_maximum
+    from progression_service import award_experience
 
 
 class GameActionError(Exception):
@@ -167,6 +173,117 @@ def _execute_travel(connection: sqlite3.Connection, character, state: dict, payl
     }
 
 
+def _pick_exploration_result(rule: dict, random_source=None) -> dict:
+    results = rule["results"]
+    total_weight = sum(item["weight"] for item in results)
+    source = random_source or secrets.SystemRandom().random
+    roll = source()
+    if (
+        isinstance(roll, bool)
+        or not isinstance(roll, (int, float))
+        or not math.isfinite(roll)
+        or not 0 <= roll < 1
+    ):
+        raise ValueError("随机源必须返回 [0, 1) 范围内的数值")
+    threshold = roll * total_weight
+    for result in results:
+        threshold -= result["weight"]
+        if threshold < 0:
+            return result
+    return results[-1]
+
+
+def _execute_exploration(
+    connection: sqlite3.Connection,
+    character,
+    state: dict,
+    payload: dict,
+    random_source=None,
+) -> dict:
+    allowed_fields = {"location_id"}
+    unknown_fields = sorted(set(payload) - allowed_fields)
+    if unknown_fields:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "探索请求只能提交地点 ID",
+            422,
+            [{"field": f"payload.{field}", "message": "字段不允许由客户端提交"} for field in unknown_fields],
+        )
+
+    location_id = payload.get("location_id")
+    if not isinstance(location_id, str) or not location_id:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "必须提供探索地点",
+            422,
+            [{"field": "payload.location_id", "message": "必须是非空字符串"}],
+        )
+    if location_id not in EXPLORATION_ALLOWED_LOCATION_IDS:
+        raise GameActionError("CONTENT_NOT_FOUND", "探索地点不存在", 404)
+    if location_id != state["current_location_id"]:
+        raise GameActionError("ACTION_NOT_ALLOWED", "只能探索当前地点", 409)
+    if state["hp_current"] <= 0:
+        raise GameActionError("ACTION_NOT_ALLOWED", "生命值为零时不能探索", 409)
+
+    rule = EXPLORATION_RULES[location_id]
+    result_definition = _pick_exploration_result(rule, random_source)
+    experience = result_definition["experience"]
+    updated_character = character
+    if experience:
+        updated_character = award_experience(
+            connection,
+            character["id"],
+            experience,
+            manage_transaction=False,
+        )
+
+    previous_maximum = state["hp_maximum"]
+    updated_maximum = previous_maximum
+    if isinstance(updated_character, dict):
+        updated_maximum = int(updated_character["derived"]["hit_points"]["maximum"])
+    maximum_gain = max(0, updated_maximum - previous_maximum)
+    hp_before_damage = min(updated_maximum, state["hp_current"] + maximum_gain)
+    damage = result_definition["damage"]
+    next_hp = max(0, hp_before_damage - damage)
+    requested_injuries = result_definition["injuries"]
+    next_injuries = min(MAX_INJURIES, state["injuries"] + requested_injuries)
+    next_time = state["time_of_day"]
+    if rule["advance_time"]:
+        next_time = TIME_OF_DAY_NEXT.get(next_time, "day")
+
+    connection.execute(
+        """
+        UPDATE game_states
+        SET hp_current = ?, injuries = ?, time_of_day = ?,
+            state_version = state_version + 1, updated_at = ?
+        WHERE character_id = ?
+        """,
+        (next_hp, next_injuries, next_time, utc_now(), state["character_id"]),
+    )
+    updated_experience = character["experience_points"]
+    if isinstance(updated_character, dict):
+        updated_experience = updated_character["experience_points"]
+    return {
+        "location_id": location_id,
+        "result_id": result_definition["id"],
+        "result_type": result_definition["type"],
+        "message": result_definition["message"],
+        "duration_minutes": rule["duration_minutes"],
+        "experience_awarded": updated_experience - character["experience_points"],
+        "hp_before": state["hp_current"],
+        "hp_after": next_hp,
+        "hp_lost": max(0, state["hp_current"] - next_hp),
+        "damage_taken": min(damage, hp_before_damage),
+        "hp_gained_from_level": max(0, hp_before_damage - state["hp_current"]),
+        "hp_maximum_before": previous_maximum,
+        "hp_maximum_after": updated_maximum,
+        "injuries_before": state["injuries"],
+        "injuries_after": next_injuries,
+        "injuries_added": next_injuries - state["injuries"],
+        "time_of_day": next_time,
+    }
+
+
 def _write_action_log(connection: sqlite3.Connection, character_id: str, state: sqlite3.Row, action: str, result: dict) -> sqlite3.Row:
     event_id = str(uuid.uuid4())
     messages = {
@@ -175,6 +292,8 @@ def _write_action_log(connection: sqlite3.Connection, character_id: str, state: 
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
+    elif action == "exploration.start":
+        messages[action] = result["message"]
     connection.execute(
         """
         INSERT INTO game_logs
@@ -200,6 +319,7 @@ def execute_action(
     owner_id: str,
     payload: dict,
     idempotency_key: str,
+    random_source=None,
 ) -> dict:
     action, expected_version, action_payload = _validate_action_payload(payload)
     body_hash = request_hash(payload)
@@ -230,6 +350,8 @@ def execute_action(
             result = _execute_rest(connection, state, action_payload)
         elif action == "travel.move":
             result = _execute_travel(connection, character, state, action_payload)
+        elif action == "exploration.start":
+            result = _execute_exploration(connection, character, state, action_payload, random_source)
         else:
             raise GameActionError("ACTION_NOT_ALLOWED", "当前动作尚未开放", 409)
         updated_state = connection.execute(

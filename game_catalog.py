@@ -38,3 +38,46 @@ TRAVEL_RULES = {
     "cost_copper": 0,
     "advance_time": True,
 }
+
+# Exploration content is intentionally temporary until the product rules are
+# confirmed. Rewards are experience-only in phase 1 because item and currency
+# assets are introduced in phase 2.
+MAX_INJURIES = 3
+EXPLORATION_RULES = {
+    location_id: {
+        "duration_minutes": location["travel_minutes"],
+        "advance_time": False,
+        "results": [
+            {
+                "id": "quiet_search",
+                "type": "story",
+                "message": "你仔细搜查了周围，没有发现值得带走的东西。",
+                "weight": 4,
+                "experience": 10,
+                "damage": 0,
+                "injuries": 0,
+            },
+            {
+                "id": "minor_hazard",
+                "type": "warning",
+                "message": "你避开了一个小陷阱，但仍受了些擦伤。",
+                "weight": 2,
+                "experience": 20,
+                "damage": 2,
+                "injuries": 1,
+            },
+            {
+                "id": "useful_clue",
+                "type": "rumor",
+                "message": "你发现了新的线索，值得在日志中记下。",
+                "weight": 1,
+                "experience": 15,
+                "damage": 0,
+                "injuries": 0,
+            },
+        ],
+    }
+    for location_id, location in TRAVEL_LOCATIONS.items()
+}
+
+EXPLORATION_ALLOWED_LOCATION_IDS = set(EXPLORATION_RULES)
