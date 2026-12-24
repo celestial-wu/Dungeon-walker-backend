@@ -12,12 +12,14 @@ try:
     from .character_routes import character_api_bp
     from .config import BASE_DIR, DEFAULT_DB_PATH
     from .db import init_db
+    from .game_routes import game_api_bp
     from .pages import pages_bp
 except ImportError:
     from auth import auth_bp
     from character_routes import character_api_bp
     from config import BASE_DIR, DEFAULT_DB_PATH
     from db import init_db
+    from game_routes import game_api_bp
     from pages import pages_bp
 
 
@@ -33,5 +35,6 @@ def create_app() -> Flask:
     app.register_blueprint(pages_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(character_api_bp)
+    app.register_blueprint(game_api_bp)
     init_db(app)
     return app

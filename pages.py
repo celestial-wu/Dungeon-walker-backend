@@ -9,11 +9,13 @@ from flask import Blueprint, current_app, redirect, render_template, url_for
 try:
     from .auth import current_user, login_required
     from .config import ABILITY_NAMES, CATALOG, MAX_CHARACTERS_PER_USER
+    from .csrf import csrf_token
     from .db import connect_db
     from .serializers import character_card, serialize_character, serialize_user
 except ImportError:
     from auth import current_user, login_required
     from config import ABILITY_NAMES, CATALOG, MAX_CHARACTERS_PER_USER
+    from csrf import csrf_token
     from db import connect_db
     from serializers import character_card, serialize_character, serialize_user
 
@@ -69,5 +71,5 @@ def game_page(character_id: str):
     character = character_card(serialize_character(row))
     return render_template(
         "game.html", user=serialize_user(user), character=character,
-        catalog=CATALOG, ability_names=ABILITY_NAMES,
+        catalog=CATALOG, ability_names=ABILITY_NAMES, csrf_token=csrf_token(),
     )

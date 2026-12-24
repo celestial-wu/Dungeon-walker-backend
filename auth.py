@@ -13,10 +13,12 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 try:
     from .db import connect_db, utc_now
+    from .csrf import csrf_token
     from .http_utils import error_response
     from .serializers import serialize_character, serialize_user
 except ImportError:
     from db import connect_db, utc_now
+    from csrf import csrf_token
     from http_utils import error_response
     from serializers import serialize_character, serialize_user
 
@@ -69,6 +71,7 @@ def register():
         return error_response("USERNAME_EXISTS", "这个账号已经注册", 409)
     session.clear()
     session["user_id"] = user_id
+    csrf_token()
     return jsonify({"user": serialize_user(user)}), 201
 
 
@@ -87,6 +90,7 @@ def login():
         return error_response("INVALID_CREDENTIALS", "账号或密码错误", 401)
     session.clear()
     session["user_id"] = user["id"]
+    csrf_token()
     return jsonify({"user": serialize_user(user)})
 
 

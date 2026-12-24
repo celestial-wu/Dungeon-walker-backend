@@ -1,0 +1,54 @@
+"""Numbered SQLite schema migrations."""
+
+from __future__ import annotations
+
+import importlib
+import sqlite3
+from datetime import datetime, timezone
+
+
+MIGRATION_MODULES = (
+    "migrations.001_initial_schema",
+    "migrations.002_game_states",
+    "migrations.003_game_action_infrastructure",
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def run_migrations(connection: sqlite3.Connection) -> None:
+    """Apply each numbered migration exactly once in version order."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.commit()
+
+    applied = {
+        row["version"]
+        for row in connection.execute("SELECT version FROM schema_migrations")
+    }
+    for module_name in MIGRATION_MODULES:
+        version = module_name.rsplit(".", 1)[-1].split("_", 1)[0]
+        if version in applied:
+            continue
+        module = importlib.import_module(module_name)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            module.apply(connection)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (version, _utc_now()),
+            )
+        except Exception:
+            connection.rollback()
+            raise
+        else:
+            connection.commit()
+        applied.add(version)

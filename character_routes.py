@@ -32,38 +32,6 @@ def health():
     return jsonify({"status": "ok", "rule_set": "2024"})
 
 
-@character_api_bp.get("/api/v1/game/<character_id>/state")
-@login_required
-def get_game_state(character_id: str):
-    with closing(connect_db(current_app)) as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        character = connection.execute(
-            "SELECT * FROM characters WHERE id = ? AND owner_id = ?",
-            (character_id, session["user_id"]),
-        ).fetchone()
-        if not character:
-            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
-        connection.execute(
-            """INSERT OR IGNORE INTO game_states
-               (character_id, hp_current, created_at, updated_at) VALUES (?, ?, ?, ?)""",
-            (character_id, json.loads(character["derived_stats_json"])["hit_points"]["current"], utc_now(), utc_now()),
-        )
-        state = connection.execute("SELECT * FROM game_states WHERE character_id = ?", (character_id,)).fetchone()
-        connection.commit()
-    derived = json.loads(character["derived_stats_json"])
-    return jsonify({
-        "state": {
-            "version": state["state_version"],
-            "character": {"id": character["id"], "name": character["name"], "level": character["level"], "experience_points": character["experience_points"]},
-            "hp": {"current": state["hp_current"], "maximum": derived["hit_points"]["maximum"], "temporary": state["hp_temporary"]},
-            "injuries": state["injuries"],
-            "location": {"id": state["current_location_id"], "name": "冒险者营地"},
-            "time_of_day": state["time_of_day"],
-        },
-        "logs": [], "next_log_cursor": 0,
-    })
-
-
 @character_api_bp.post("/api/v1/characters/preview")
 def preview():
     derived, errors = preview_character(request.get_json(silent=True))

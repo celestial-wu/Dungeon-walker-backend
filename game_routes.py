@@ -1,0 +1,84 @@
+"""Authenticated adventure state and action endpoints."""
+
+from __future__ import annotations
+
+from contextlib import closing
+
+from flask import Blueprint, current_app, jsonify, request, session
+
+try:
+    from .auth import login_required
+    from .csrf import csrf_is_valid, csrf_token
+    from .db import connect_db
+    from .game_service import GameActionError, execute_action
+    from .game_state import ensure_game_state, load_owned_character, serialize_game_state, serialize_log
+    from .http_utils import error_response
+except ImportError:
+    from auth import login_required
+    from csrf import csrf_is_valid, csrf_token
+    from db import connect_db
+    from game_service import GameActionError, execute_action
+    from game_state import ensure_game_state, load_owned_character, serialize_game_state, serialize_log
+    from http_utils import error_response
+
+
+game_api_bp = Blueprint("game_api", __name__)
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/state")
+@login_required
+def get_game_state(character_id: str):
+    try:
+        log_after = int(request.args.get("log_after", "0"))
+        log_limit = int(request.args.get("log_limit", "100"))
+    except ValueError:
+        return error_response("VALIDATION_FAILED", "日志游标必须是整数", 422)
+    if log_after < 0 or log_limit < 1 or log_limit > 100:
+        return error_response("VALIDATION_FAILED", "日志游标或数量超出范围", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if not character:
+            connection.rollback()
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        state = ensure_game_state(connection, character)
+        logs = connection.execute(
+            """
+            SELECT * FROM game_logs
+            WHERE character_id = ? AND id > ?
+            ORDER BY id
+            LIMIT ?
+            """,
+            (character_id, log_after, log_limit),
+        ).fetchall()
+        connection.commit()
+    serialized_logs = [serialize_log(row) for row in logs]
+    next_cursor = serialized_logs[-1]["id"] if serialized_logs else log_after
+    return jsonify({
+        "csrf_token": csrf_token(),
+        "state": serialize_game_state(character, state),
+        "logs": serialized_logs,
+        "next_log_cursor": next_cursor,
+    })
+
+
+@game_api_bp.post("/api/v1/game/<character_id>/actions")
+@login_required
+def game_action(character_id: str):
+    if not csrf_is_valid():
+        return error_response("CSRF_FAILED", "缺少或无效的 CSRF token", 403)
+    if not request.is_json:
+        return error_response("INVALID_JSON", "请求必须使用 application/json", 400)
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return error_response("INVALID_JSON", "请求体不是有效 JSON", 400)
+    idempotency_key = request.headers.get("Idempotency-Key", "")
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 128:
+        return error_response("VALIDATION_FAILED", "必须提供 1 到 128 字符的 Idempotency-Key", 422)
+    try:
+        with closing(connect_db(current_app)) as connection:
+            response = execute_action(connection, character_id, session["user_id"], payload, idempotency_key.strip())
+        return jsonify(response)
+    except GameActionError as error:
+        return error_response(error.code, error.message, error.status, error.fields)
+
