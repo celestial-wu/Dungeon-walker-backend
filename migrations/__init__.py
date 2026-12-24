@@ -11,6 +11,7 @@ MIGRATION_MODULES = (
     "migrations.001_initial_schema",
     "migrations.002_game_states",
     "migrations.003_game_action_infrastructure",
+    "migrations.004_inventory_stacks",
 )
 
 

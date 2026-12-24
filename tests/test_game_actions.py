@@ -107,6 +107,89 @@ class GameActionTest(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_action_requests").fetchone()[0], 1)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_logs").fetchone()[0], 1)
 
+    def test_inventory_sort_persists_order_and_is_idempotent(self):
+        initial = self.get_state()
+        with sqlite3.connect(self.path) as connection:
+            connection.executemany(
+                """
+                INSERT INTO inventory_stacks
+                (id, character_id, container_id, item_id, quantity, slot_index, created_at, updated_at)
+                VALUES (?, ?, 'inventory', ?, ?, ?, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')
+                """,
+                [
+                    ("stack-ration", self.character_id, "trail-ration", 2, 0),
+                    ("stack-notes", self.character_id, "field-notes", 1, 1),
+                    ("stack-coin", self.character_id, "old-coin", 3, 2),
+                ],
+            )
+
+        current = self.get_state()
+        self.assertEqual(
+            [stack["id"] for stack in current["state"]["inventory"]],
+            ["stack-ration", "stack-notes", "stack-coin"],
+        )
+        body = {
+            "action": "inventory.sort",
+            "expected_state_version": initial["state"]["version"],
+            "payload": {"stack_ids": ["stack-coin", "stack-ration", "stack-notes"]},
+        }
+        first = self.post_action(body, "inventory-sort-1", current["csrf_token"])
+        replay = self.post_action(body, "inventory-sort-1", current["csrf_token"])
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(replay.status_code, 200, replay.json)
+        self.assertEqual(replay.json, first.json)
+        self.assertEqual(first.json["state_version"], 2)
+
+        refreshed = self.get_state()
+        self.assertEqual(
+            [stack["id"] for stack in refreshed["state"]["inventory"]],
+            ["stack-coin", "stack-ration", "stack-notes"],
+        )
+        self.assertEqual(refreshed["state"]["version"], 2)
+        self.assertEqual(len(refreshed["logs"]), 1)
+
+    def test_inventory_sort_rejects_stack_ids_outside_current_inventory(self):
+        state = self.get_state()
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                """
+                INSERT INTO inventory_stacks
+                (id, character_id, item_id, quantity, created_at, updated_at)
+                VALUES ('stack-owned', ?, 'trail-ration', 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')
+                """,
+                (self.character_id,),
+            )
+        response = self.post_action(
+            {
+                "action": "inventory.sort",
+                "expected_state_version": state["state"]["version"],
+                "payload": {"stack_ids": ["stack-owned", "stack-from-another-character"]},
+            },
+            "inventory-sort-invalid-1",
+            state["csrf_token"],
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json["error"]["code"], "VALIDATION_FAILED")
+        refreshed = self.get_state()
+        self.assertEqual(refreshed["state"]["version"], 1)
+        self.assertEqual([stack["id"] for stack in refreshed["state"]["inventory"]], ["stack-owned"])
+        self.assertEqual(refreshed["logs"], [])
+
+    def test_inventory_stack_quantity_must_be_positive(self):
+        self.get_state()
+        for quantity in (0, -1):
+            with self.subTest(quantity=quantity):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    with sqlite3.connect(self.path) as connection:
+                        connection.execute(
+                            """
+                            INSERT INTO inventory_stacks
+                            (id, character_id, item_id, quantity, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')
+                            """,
+                            (f"stack-invalid-{quantity}", self.character_id, f"item-{quantity}", quantity),
+                        )
+
     def test_reusing_key_with_different_body_and_stale_version_are_rejected(self):
         state = self.get_state()
         token = state["csrf_token"]

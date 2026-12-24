@@ -36,8 +36,8 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003"])
-        self.assertTrue({"users", "characters", "game_states"}.issubset(tables))
+        self.assertEqual(versions, ["001", "002", "003", "004"])
+        self.assertTrue({"users", "characters", "game_states", "inventory_stacks"}.issubset(tables))
 
     def test_reinitialization_does_not_duplicate_migration_records(self):
         main.init_db()

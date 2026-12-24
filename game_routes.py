@@ -42,6 +42,15 @@ def get_game_state(character_id: str):
             connection.rollback()
             return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
         state = ensure_game_state(connection, character)
+        inventory = connection.execute(
+            """
+            SELECT id, container_id, item_id, quantity, slot_index, metadata_json
+            FROM inventory_stacks
+            WHERE character_id = ? AND container_id = 'inventory'
+            ORDER BY slot_index, id
+            """,
+            (character_id,),
+        ).fetchall()
         logs = connection.execute(
             """
             SELECT * FROM game_logs
@@ -56,7 +65,7 @@ def get_game_state(character_id: str):
     next_cursor = serialized_logs[-1]["id"] if serialized_logs else log_after
     return jsonify({
         "csrf_token": csrf_token(),
-        "state": serialize_game_state(character, state),
+        "state": serialize_game_state(character, state, inventory),
         "logs": serialized_logs,
         "next_log_cursor": next_cursor,
     })

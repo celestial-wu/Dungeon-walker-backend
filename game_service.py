@@ -85,6 +85,71 @@ def _execute_tactic_set(connection: sqlite3.Connection, state: sqlite3.Row, payl
     return {"tactic_id": tactic_id}
 
 
+def _execute_inventory_sort(connection: sqlite3.Connection, state: sqlite3.Row, payload: dict) -> dict:
+    unknown_fields = sorted(set(payload) - {"stack_ids"})
+    if unknown_fields:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "背包排序请求包含不支持的字段",
+            422,
+            [{"field": f"payload.{field}", "message": "字段不允许由客户端提交"} for field in unknown_fields],
+        )
+
+    requested_ids = payload.get("stack_ids")
+    if not isinstance(requested_ids, list) or any(not isinstance(item, str) or not item for item in requested_ids):
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "必须提交背包物品堆叠 ID 列表",
+            422,
+            [{"field": "payload.stack_ids", "message": "必须是字符串 ID 数组"}],
+        )
+    if len(set(requested_ids)) != len(requested_ids):
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "背包排序列表不能包含重复堆叠",
+            422,
+            [{"field": "payload.stack_ids", "message": "每个堆叠 ID 只能出现一次"}],
+        )
+
+    rows = connection.execute(
+        """
+        SELECT id FROM inventory_stacks
+        WHERE character_id = ? AND container_id = 'inventory'
+        ORDER BY slot_index, id
+        """,
+        (state["character_id"],),
+    ).fetchall()
+    existing_ids = [row["id"] for row in rows]
+    if set(requested_ids) != set(existing_ids):
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "排序列表必须且只能包含当前角色背包中的全部堆叠",
+            422,
+            [{"field": "payload.stack_ids", "message": "存在缺失、额外或不属于当前背包的堆叠 ID"}],
+        )
+    if requested_ids == existing_ids:
+        raise GameActionError("ACTION_NOT_ALLOWED", "背包顺序没有变化", 409)
+
+    for slot_index, stack_id in enumerate(requested_ids):
+        connection.execute(
+            """
+            UPDATE inventory_stacks
+            SET slot_index = ?, updated_at = ?
+            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+            """,
+            (slot_index, utc_now(), stack_id, state["character_id"]),
+        )
+    connection.execute(
+        """
+        UPDATE game_states
+        SET state_version = state_version + 1, updated_at = ?
+        WHERE character_id = ?
+        """,
+        (utc_now(), state["character_id"]),
+    )
+    return {"stack_ids": requested_ids}
+
+
 def _execute_rest(connection: sqlite3.Connection, state: dict, payload: dict) -> dict:
     kind = payload.get("kind")
     if kind not in REST_RULES:
@@ -289,6 +354,7 @@ def _write_action_log(connection: sqlite3.Connection, character_id: str, state: 
     messages = {
         "tactic.set": "战术倾向已调整。",
         "rest.start": "你完成了休息，状态已经恢复。",
+        "inventory.sort": "你整理了背包中的物品顺序。",
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
@@ -346,6 +412,8 @@ def execute_action(
             raise GameActionError("STATE_VERSION_CONFLICT", "角色状态已变化，请重新读取状态", 409)
         if action == "tactic.set":
             result = _execute_tactic_set(connection, state, action_payload)
+        elif action == "inventory.sort":
+            result = _execute_inventory_sort(connection, state, action_payload)
         elif action == "rest.start":
             result = _execute_rest(connection, state, action_payload)
         elif action == "travel.move":
