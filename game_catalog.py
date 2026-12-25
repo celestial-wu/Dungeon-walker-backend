@@ -94,3 +94,7 @@ EXPLORATION_ALLOWED_LOCATION_IDS = set(EXPLORATION_RULES)
 # (location_id, result_id) -> {"item_id": ..., "quantity": ...}.
 # No live drops until the item sources and quantities have been confirmed.
 EXPLORATION_ITEM_REWARDS: dict[tuple[str, str], dict] = {}
+
+# (location_id, result_id) -> {"delta_copper": ...}.
+# No live rewards until the economic rules have been confirmed.
+EXPLORATION_CURRENCY_REWARDS: dict[tuple[str, str], dict] = {}

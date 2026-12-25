@@ -11,10 +11,11 @@ import sqlite3
 import uuid
 
 try:
-    from .currency_service import MAX_SQLITE_INTEGER
+    from .currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from .db import utc_now
     from .game_catalog import (
         EXPLORATION_ALLOWED_LOCATION_IDS,
+        EXPLORATION_CURRENCY_REWARDS,
         EXPLORATION_ITEM_REWARDS,
         EXPLORATION_RULES,
         ITEM_CATALOG,
@@ -30,10 +31,11 @@ try:
     from .inventory_service import InventoryError, grant_inventory_item
     from .progression_service import award_experience
 except ImportError:
-    from currency_service import MAX_SQLITE_INTEGER
+    from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
     from game_catalog import (
         EXPLORATION_ALLOWED_LOCATION_IDS,
+        EXPLORATION_CURRENCY_REWARDS,
         EXPLORATION_ITEM_REWARDS,
         EXPLORATION_RULES,
         ITEM_CATALOG,
@@ -385,6 +387,41 @@ def _grant_exploration_item(
     return display
 
 
+def _grant_exploration_currency(
+    connection: sqlite3.Connection, character_id: str, location_id: str, result_id: str, event_id: str,
+) -> dict | None:
+    key = (location_id, result_id)
+    if key not in EXPLORATION_CURRENCY_REWARDS:
+        return None
+    reward = EXPLORATION_CURRENCY_REWARDS[key]
+    if (
+        not isinstance(reward, dict)
+        or set(reward) != {"delta_copper"}
+        or type(reward["delta_copper"]) is not int
+        or not 1 <= reward["delta_copper"] <= MAX_SQLITE_INTEGER
+    ):
+        logging.getLogger(__name__).error("Invalid exploration currency reward for %s/%s", location_id, result_id)
+        raise GameActionError("INTERNAL_ERROR", "探索奖励配置异常，本次探索未结算", 500)
+
+    delta_copper = reward["delta_copper"]
+    try:
+        balance_after = apply_currency_delta(
+            connection,
+            character_id,
+            delta_copper,
+            "exploration.reward",
+            event_id,
+        )
+    except CurrencyError as error:
+        raise GameActionError(error.code, error.message, error.status) from error
+
+    display = {"delta_copper": delta_copper, "balance_after": balance_after}
+    for field in ("delta_copper", "balance_after"):
+        if display[field] > MAX_JS_SAFE_INTEGER:
+            display[f"{field}_text"] = str(display[field])
+    return display
+
+
 def _execute_exploration(
     connection: sqlite3.Connection,
     character,
@@ -421,6 +458,9 @@ def _execute_exploration(
     rule = EXPLORATION_RULES[location_id]
     result_definition = _pick_exploration_result(rule, random_source)
     item_reward = _grant_exploration_item(
+        connection, character["id"], location_id, result_definition["id"], event_id,
+    )
+    currency_reward = _grant_exploration_currency(
         connection, character["id"], location_id, result_definition["id"], event_id,
     )
     experience = result_definition["experience"]
@@ -481,6 +521,10 @@ def _execute_exploration(
     if item_reward is not None:
         result["item_reward"] = item_reward
         result["message"] += f" 获得{item_reward['name']} × {item_reward['quantity_granted']}。"
+    if currency_reward is not None:
+        result["currency_reward"] = currency_reward
+        amount_text = currency_reward.get("delta_copper_text", str(currency_reward["delta_copper"]))
+        result["message"] += f" 获得铜币 × {amount_text}。"
     return result
 
 

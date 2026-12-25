@@ -15,12 +15,13 @@ from unittest.mock import patch
 import game_service
 import main
 from currency_service import apply_currency_delta
-from game_catalog import EXPLORATION_ITEM_REWARDS, ITEM_CATALOG
+from game_catalog import EXPLORATION_CURRENCY_REWARDS, EXPLORATION_ITEM_REWARDS, ITEM_CATALOG
 from game_state import serialize_item_catalog
 from inventory_service import grant_inventory_item
 
 
 CLUE_REWARDS = {("camp", "useful_clue"): {"item_id": "field-notes", "quantity": 2}}
+CURRENCY_REWARDS = {("camp", "useful_clue"): {"delta_copper": 25}}
 
 
 def explore_camp(version=1, **fields):
@@ -734,6 +735,79 @@ class GameActionTest(unittest.TestCase):
         with closing(main.connect_db()) as connection:
             events = connection.execute("SELECT action_event_id FROM inventory_grant_events").fetchall()
         self.assertCountEqual([row[0] for row in events], [entry["event_id"] for entry in current["logs"]])
+
+    @patch.dict(EXPLORATION_CURRENCY_REWARDS, CURRENCY_REWARDS, clear=True)
+    def test_exploration_currency_reward_updates_wallet_ledger_and_log(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        token = self.get_state()["csrf_token"]
+        first = self.post_action(explore_camp(), "coins-first", token)
+        self.assertEqual(first.status_code, 200, first.json)
+        reward = first.json["result"]["currency_reward"]
+        self.assertEqual(reward, {"delta_copper": 25, "balance_after": 25})
+        self.assertEqual(first.json["logs"][0]["detail"]["currency_reward"], reward)
+        self.assertIn("获得铜币 × 25", first.json["result"]["message"])
+        self.assertEqual(self.get_state()["state"]["currency"]["copper_total"], 25)
+
+        with closing(main.connect_db()) as connection:
+            ledger = connection.execute(
+                "SELECT action_event_id, delta_copper, balance_after, reason_code "
+                "FROM currency_ledger"
+            ).fetchone()
+        self.assertEqual(
+            tuple(ledger),
+            (first.json["logs"][0]["event_id"], 25, 25, "exploration.reward"),
+        )
+
+    @patch.dict(EXPLORATION_CURRENCY_REWARDS, CURRENCY_REWARDS, clear=True)
+    def test_exploration_currency_reward_replay_is_idempotent(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        token = self.get_state()["csrf_token"]
+        first = self.post_action(explore_camp(), "coins-first", token)
+        second = self.post_action(explore_camp(2), "coins-second", token)
+        replay = self.post_action(explore_camp(), "coins-first", token)
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(second.status_code, 200, second.json)
+        self.assertEqual(replay.json, first.json)
+        self.assertEqual(second.json["result"]["currency_reward"], {"delta_copper": 25, "balance_after": 50})
+        self.assertEqual(self.get_state()["state"]["currency"]["copper_total"], 50)
+        with closing(main.connect_db()) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM currency_ledger").fetchone()[0], 2)
+
+    def test_exploration_currency_reward_invalid_rules_cannot_partially_settle(self):
+        start = self.get_state()
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        invalid = [{}, {"delta_copper": 0}, {"delta_copper": -1}, {"delta_copper": True},
+                   {"delta_copper": 1.5}, {"delta_copper": "25"}, {"delta_copper": 2**63},
+                   {"delta_copper": 1, "reason_code": "spoofed"}]
+        for reward in invalid:
+            with self.subTest(reward=reward), patch.dict(
+                EXPLORATION_CURRENCY_REWARDS,
+                {("camp", "useful_clue"): reward},
+                clear=True,
+            ):
+                with self.assertLogs("game_service", level="ERROR"):
+                    response = self.post_action(explore_camp(), "invalid-coins", start["csrf_token"])
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json["error"]["code"], "INTERNAL_ERROR")
+        self.assertEqual(self.get_state(), start)
+        with closing(main.connect_db()) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM currency_ledger").fetchone()[0], 0)
+
+    @patch.dict(EXPLORATION_CURRENCY_REWARDS, {("camp", "useful_clue"): {"delta_copper": 2**63 - 1}}, clear=True)
+    def test_exploration_currency_reward_preserves_large_integer_and_rolls_back_overflow(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        token = self.get_state()["csrf_token"]
+        first = self.post_action(explore_camp(), "coins-max", token)
+        self.assertEqual(first.status_code, 200, first.json)
+        reward = first.json["result"]["currency_reward"]
+        maximum = str(2**63 - 1)
+        self.assertEqual(reward["delta_copper_text"], maximum)
+        self.assertEqual(reward["balance_after_text"], maximum)
+        before = self.get_state()
+        overflow = self.post_action(explore_camp(2), "coins-overflow", token)
+        self.assertEqual(overflow.status_code, 422)
+        self.assertEqual(overflow.json["error"]["code"], "VALIDATION_FAILED")
+        self.assertEqual(self.get_state(), before)
 
     @patch.dict(EXPLORATION_ITEM_REWARDS, {}, clear=True)
     def test_exploration_item_unconfigured_keeps_original_settlement(self):

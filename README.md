@@ -51,9 +51,9 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - `GET /api/v1/game/<character_id>/currency-ledger` 读取角色自己的货币流水，使用 `limit`（默认 50，最大 100）和 `before` 游标向更早记录翻页。流水使用数据库事务序号稳定排序。
 - `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
 
-冒险动作目前包括 `inventory.drop`。请求体使用 `payload.stack_id` 和正整数 `payload.quantity`，服务端只允许丢弃当前角色背包中的堆叠，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
+冒险动作目前包括 `inventory.drop` 和 `exploration.start`。`inventory.drop` 请求体使用 `payload.stack_id` 和正整数 `payload.quantity`，服务端只允许丢弃当前角色背包中的堆叠，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
 
-货币钱包目前以 0 铜币惰性初始化。`currency_service.py` 提供要求调用方处于写事务内的余额变更和账本幂等记录，尚未连接探索奖励、商店消费等动作；初始资产与经济规则确认后再接入。
+货币钱包目前以 0 铜币惰性初始化。`currency_service.py` 提供要求调用方处于写事务内的余额变更和账本幂等记录，探索货币奖励可以通过服务端配置接入，商店消费等动作仍未接入；初始资产与经济规则确认后再开放正式奖励。
 
 可使用 `.\venv\Scripts\python.exe currency_audit.py` 只读检查全部钱包和流水的余额一致性。检查在一致的只读事务快照中进行。发现问题时命令以退出码 1 结束，并输出可定位的角色和流水序号。
 
@@ -74,6 +74,18 @@ EXPLORATION_ITEM_REWARDS = {
 ~~~
 
 `exploration.start` 的 `payload` 只接受 `location_id`。有掉落时，响应的 `result.item_reward` 与日志的 `detail.item_reward` 包含物品 ID、名称、堆叠 ID、发放数量和发放后的堆叠数量。未配置的地点或结果保持原有结算，不返回该字段。
+
+## 验证探索货币奖励
+
+探索货币奖励使用 `game_catalog.py` 中的 `EXPLORATION_CURRENCY_REWARDS` 配置，默认留空。配置键是 `(location_id, result_id)`，值必须是正整数 `delta_copper`。奖励与探索经验、HP、伤势、日志和状态版本在同一事务中提交，动作重放不会再次写入账本。
+
+~~~python
+EXPLORATION_CURRENCY_REWARDS = {
+    ("camp", "useful_clue"): {"delta_copper": 25},
+}
+~~~
+
+有奖励时，响应的 `result.currency_reward` 和日志的 `detail.currency_reward` 返回 `delta_copper` 与发放后的 `balance_after`。超出 JavaScript 安全整数范围时附带对应的文本字段。正式铜币数值仍待产品规则确认。
 
 ## 验证背包查询
 
