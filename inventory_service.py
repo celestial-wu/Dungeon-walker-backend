@@ -1,0 +1,181 @@
+"""Transactional helpers for trusted server-side inventory grants."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+
+try:
+    from .currency_service import MAX_SQLITE_INTEGER
+    from .db import utc_now
+except ImportError:
+    from currency_service import MAX_SQLITE_INTEGER
+    from db import utc_now
+
+
+class InventoryError(Exception):
+    """A validated inventory operation that cannot be settled."""
+
+    def __init__(self, code: str, message: str, status: int):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+def _require_write_transaction(connection: sqlite3.Connection) -> None:
+    if not connection.in_transaction:
+        raise RuntimeError("inventory operations require an active write transaction")
+
+
+def _canonical_metadata(metadata: dict) -> str:
+    if not isinstance(metadata, dict):
+        raise InventoryError("VALIDATION_FAILED", "物品 metadata 必须是 JSON 对象", 422)
+    try:
+        canonical = json.dumps(
+            metadata,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        encoded = canonical.encode("utf-8")
+        if len(encoded) > 64 * 1024:
+            raise InventoryError("VALIDATION_FAILED", "物品 metadata 超出可保存范围", 422)
+        return canonical
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as error:
+        raise InventoryError("VALIDATION_FAILED", "物品 metadata 必须是有效 JSON", 422) from error
+
+
+def grant_inventory_item(
+    connection: sqlite3.Connection,
+    character_id: str,
+    item_id: str,
+    quantity: int,
+    action_event_id: str,
+    metadata: dict | None = None,
+) -> dict:
+    """Grant a trusted item to a character's inventory inside its transaction.
+
+    Identical event replays return their first result without changing stacks.
+    A reused event ID with different grant contents raises an idempotency
+    conflict. Callers own commit and rollback, and should acquire a write lock
+    before invoking this helper.
+    """
+    _require_write_transaction(connection)
+    if not isinstance(character_id, str) or not character_id:
+        raise InventoryError("VALIDATION_FAILED", "角色 ID 无效", 422)
+    if not isinstance(item_id, str) or not item_id.strip() or len(item_id) > 128:
+        raise InventoryError("VALIDATION_FAILED", "物品 ID 必须是 1 到 128 字符", 422)
+    if (
+        isinstance(quantity, bool)
+        or not isinstance(quantity, int)
+        or quantity < 1
+        or quantity > MAX_SQLITE_INTEGER
+    ):
+        raise InventoryError("VALIDATION_FAILED", "物品数量必须是有效正整数", 422)
+    if not isinstance(action_event_id, str) or not action_event_id.strip() or len(action_event_id) > 128:
+        raise InventoryError("VALIDATION_FAILED", "业务事件 ID 必须是 1 到 128 字符", 422)
+    canonical_metadata = _canonical_metadata({} if metadata is None else metadata)
+
+    character_exists = connection.execute(
+        "SELECT 1 FROM characters WHERE id = ?", (character_id,)
+    ).fetchone()
+    if character_exists is None:
+        raise InventoryError("CHARACTER_NOT_FOUND", "角色不存在", 404)
+
+    existing = connection.execute(
+        """
+        SELECT character_id, item_id, quantity, metadata_json, result_json
+        FROM inventory_grant_events
+        WHERE action_event_id = ?
+        """,
+        (action_event_id,),
+    ).fetchone()
+    if existing is not None:
+        if (
+            existing["character_id"] != character_id
+            or existing["item_id"] != item_id
+            or existing["quantity"] != quantity
+            or existing["metadata_json"] != canonical_metadata
+        ):
+            raise InventoryError("INVENTORY_EVENT_CONFLICT", "物品事件 ID 已用于其他发放", 409)
+        return json.loads(existing["result_json"])
+
+    stack = connection.execute(
+        """
+        SELECT id, quantity
+        FROM inventory_stacks
+        WHERE character_id = ? AND container_id = 'inventory'
+          AND item_id = ? AND metadata_json = ?
+        """,
+        (character_id, item_id, canonical_metadata),
+    ).fetchone()
+    if stack is not None:
+        next_quantity = stack["quantity"] + quantity
+        if next_quantity > MAX_SQLITE_INTEGER:
+            raise InventoryError("VALIDATION_FAILED", "物品堆叠数量超出可保存范围", 422)
+        connection.execute(
+            """
+            UPDATE inventory_stacks
+            SET quantity = ?, updated_at = ?
+            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+            """,
+            (next_quantity, utc_now(), stack["id"], character_id),
+        )
+        stack_id = stack["id"]
+    else:
+        next_slot = connection.execute(
+            """
+            SELECT COALESCE(MAX(slot_index), -1) + 1
+            FROM inventory_stacks
+            WHERE character_id = ? AND container_id = 'inventory'
+            """,
+            (character_id,),
+        ).fetchone()[0]
+        stack_id = str(uuid.uuid4())
+        now = utc_now()
+        connection.execute(
+            """
+            INSERT INTO inventory_stacks
+            (id, character_id, container_id, item_id, quantity, slot_index,
+             metadata_json, created_at, updated_at)
+            VALUES (?, ?, 'inventory', ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                stack_id,
+                character_id,
+                item_id,
+                quantity,
+                next_slot,
+                canonical_metadata,
+                now,
+                now,
+            ),
+        )
+        next_quantity = quantity
+
+    result = {
+        "stack_id": stack_id,
+        "item_id": item_id,
+        "quantity_granted": quantity,
+        "quantity_after": next_quantity,
+    }
+    connection.execute(
+        """
+        INSERT INTO inventory_grant_events
+        (action_event_id, character_id, item_id, quantity, metadata_json, result_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            action_event_id,
+            character_id,
+            item_id,
+            quantity,
+            canonical_metadata,
+            json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+            utc_now(),
+        ),
+    )
+    return result

@@ -25,6 +25,7 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - db.py：SQLite 连接与表结构初始化。
 - game_routes.py：登录保护下的冒险状态与动作 API。
 - currency_service.py：事务内钱包初始化、货币变动与账本幂等记录。
+- inventory_service.py：事务内可信物品发放、堆叠合并与业务事件幂等，不提供玩家直接发放接口。
 - character_rules.py：角色校验、属性计算和服务端规则。
 - auth.py：登录会话、注册登录接口和登录保护装饰器。
 - pages.py：登录页、角色栏位页、创建页和冒险界面。

@@ -182,6 +182,18 @@
 
 相同 key 与相同 body 重放时返回保存的原结果。key 相同但 body 不同返回 `IDEMPOTENCY_KEY_REUSED`。建议保留至少 7 天，实际清理周期可配置。业务事件（例如领奖）还必须有自己的唯一约束，不能只靠客户端 key 防重复。
 
+#### `inventory_grant_events`
+
+- `action_event_id TEXT PRIMARY KEY`
+- `character_id TEXT NOT NULL`
+- `item_id TEXT NOT NULL`
+- `quantity INTEGER NOT NULL CHECK (quantity > 0)`
+- `metadata_json TEXT NOT NULL`
+- `result_json TEXT NOT NULL`
+- `created_at TEXT NOT NULL`
+
+该表记录可信服务端物品入包事件。发放服务要求调用方持有写事务，按角色、物品和规范化 metadata 合并现有背包堆叠；相同事件重放返回首次结果，不同内容复用事件 ID 会冲突。此服务原语不代表正式物品目录、来源奖励或玩家可调用接口已经启用。
+
 #### `currency_ledger`（阶段 1 可不启用写入，阶段 2 必须启用）
 
 - `id TEXT PRIMARY KEY`
@@ -510,6 +522,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - [x] 货币流水按角色所有权提供只读游标分页接口，使用事务序号保证同时间戳记录的顺序稳定。
 - [x] 增加只读货币对账工具，在一致事务快照中校验流水余额链、钱包最终余额和孤立流水。
 - [x] 增加只读数据库审计命令，检查 SQLite 完整性、外键引用、JSON 可解析性和货币一致性。
+- [x] 可信物品发放事务服务支持堆叠合并、metadata 区分和业务事件幂等；正式物品目录及公开奖励动作待定。
 - [x] `inventory.drop` 支持服务端校验的部分丢弃和整堆删除，写入状态版本与日志并支持幂等重放。
 - [ ] 物品来源、初始资产、银行访问地点和正式物品目录待确认，暂不从旧浏览器演示数据导入。
 

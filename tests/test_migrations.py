@@ -36,13 +36,14 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006"])
+        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007"])
         self.assertTrue(
             {
                 "users",
                 "characters",
                 "game_states",
                 "inventory_stacks",
+                "inventory_grant_events",
                 "character_wallets",
                 "currency_ledger",
             }.issubset(tables)

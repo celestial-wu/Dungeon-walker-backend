@@ -26,6 +26,8 @@ JSON_COLUMNS = (
     ("game_logs", "id", "detail_json"),
     ("game_action_requests", "character_id", "response_json"),
     ("inventory_stacks", "id", "metadata_json"),
+    ("inventory_grant_events", "action_event_id", "metadata_json"),
+    ("inventory_grant_events", "action_event_id", "result_json"),
 )
 REQUIRED_TABLES = {
     "users",
@@ -34,6 +36,7 @@ REQUIRED_TABLES = {
     "game_logs",
     "game_action_requests",
     "inventory_stacks",
+    "inventory_grant_events",
     "character_wallets",
     "currency_ledger",
 }

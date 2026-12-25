@@ -89,6 +89,27 @@ class DatabaseAuditTest(unittest.TestCase):
             "column": "choices_json",
         }])
 
+    def test_invalid_inventory_grant_json_is_reported(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute(
+                """
+                INSERT INTO inventory_grant_events
+                (action_event_id, character_id, item_id, quantity, metadata_json, result_json, created_at)
+                VALUES ('audit-event', ?, 'herb', 1, '{invalid', '{}', 'test')
+                """,
+                (self.character_id,),
+            )
+            connection.commit()
+            result = audit_database(connection)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["invalid_json"], [{
+            "code": "INVALID_JSON",
+            "table": "inventory_grant_events",
+            "row_key": "audit-event",
+            "column": "metadata_json",
+        }])
+
     def test_foreign_key_violation_is_reported(self):
         with closing(main.connect_db()) as connection:
             connection.execute("PRAGMA foreign_keys = OFF")
