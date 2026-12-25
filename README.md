@@ -48,10 +48,24 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - `GET /api/v1/game/<character_id>/state` 默认返回冒险状态、完整背包和日志。传入 `include_inventory=0` 可跳过背包查询并省略 `state.inventory`，保留铜币余额等其他字段。
 - `GET /api/v1/game/<character_id>/item-catalog` 供角色主人只读查询物品展示目录。返回目录版本 `catalog_version` 和按物品 ID 索引的 `items`，即使背包为空也可查看。
 - `GET /api/v1/game/<character_id>/inventory` 只读查询自己的背包和随身铜币。每页默认 50 组，`limit` 可设为 1 到 100。将上一页的 `next_cursor` 作为 `after` 传入即可继续读取。
+- `GET /api/v1/game/<character_id>/bank` 读取当前可访问地点的银行堆叠。银行访问地点和容量由服务端配置，默认关闭。
 - `GET /api/v1/game/<character_id>/currency-ledger` 读取角色自己的货币流水，使用 `limit`（默认 50，最大 100）和 `before` 游标向更早记录翻页。流水使用数据库事务序号稳定排序。
 - `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
 
-冒险动作目前包括 `inventory.drop` 和 `exploration.start`。`inventory.drop` 请求体使用 `payload.stack_id` 和正整数 `payload.quantity`，服务端只允许丢弃当前角色背包中的堆叠，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
+冒险动作目前包括 `inventory.drop`、`exploration.start`、`bank.deposit` 和 `bank.withdraw`。`inventory.drop` 请求体使用 `payload.stack_id` 和正整数 `payload.quantity`，服务端只允许丢弃当前角色背包中的堆叠，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
+
+银行动作包括 `bank.deposit` 和 `bank.withdraw`。两者都只接受 `payload.stack_id` 与正整数 `payload.quantity`，服务端会校验当前地点、角色所有权、来源容器、数量和银行堆叠容量。同物品且 metadata 相同的目标堆叠会合并，存取、状态版本和日志在同一事务中完成，重复请求只返回首次结果。
+
+银行默认关闭。页面或集成测试需要临时启用时，在 `game_catalog.py` 使用测试配置：
+
+~~~python
+BANK_RULES = {
+    "access_location_ids": {"camp"},
+    "max_stacks": 20,
+}
+~~~
+
+`max_stacks` 是当前实现的堆叠数量上限。物品重量、绑定、容量换算和正式银行地点仍待产品规则确认。
 
 货币钱包目前以 0 铜币惰性初始化。`currency_service.py` 提供要求调用方处于写事务内的余额变更和账本幂等记录，探索货币奖励可以通过服务端配置接入，商店消费等动作仍未接入；初始资产与经济规则确认后再开放正式奖励。
 

@@ -74,15 +74,16 @@ def load_owned_inventory_summary(
     ).fetchone()
 
 
-def load_inventory_stacks(
+def load_container_stacks(
     connection: sqlite3.Connection,
     character_id: str,
+    container_id: str,
     *,
     after: tuple[int, str] | None = None,
     limit: int = -1,
 ) -> list[sqlite3.Row]:
-    """Use the same ordering for the full state and individual inventory pages."""
-    params: list[object] = [character_id]
+    """Use the same ordering for a character container and its pages."""
+    params: list[object] = [character_id, container_id]
     cursor_clause = ""
     if after is not None:
         cursor_clause = "AND (slot_index, id) > (?, ?)"
@@ -92,12 +93,29 @@ def load_inventory_stacks(
         f"""
         SELECT id, container_id, item_id, quantity, slot_index, metadata_json
         FROM inventory_stacks
-        WHERE character_id = ? AND container_id = 'inventory' {cursor_clause}
+        WHERE character_id = ? AND container_id = ? {cursor_clause}
         ORDER BY slot_index, id
         LIMIT ?
         """,
         params,
     ).fetchall()
+
+
+def load_inventory_stacks(
+    connection: sqlite3.Connection,
+    character_id: str,
+    *,
+    after: tuple[int, str] | None = None,
+    limit: int = -1,
+) -> list[sqlite3.Row]:
+    """Use the same ordering for the full state and individual inventory pages."""
+    return load_container_stacks(
+        connection,
+        character_id,
+        "inventory",
+        after=after,
+        limit=limit,
+    )
 
 
 def serialize_currency(copper_total: int) -> dict:

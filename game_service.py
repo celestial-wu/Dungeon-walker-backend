@@ -14,6 +14,7 @@ try:
     from .currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from .db import utc_now
     from .game_catalog import (
+        BANK_RULES,
         EXPLORATION_ALLOWED_LOCATION_IDS,
         EXPLORATION_CURRENCY_REWARDS,
         EXPLORATION_ITEM_REWARDS,
@@ -34,6 +35,7 @@ except ImportError:
     from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
     from game_catalog import (
+        BANK_RULES,
         EXPLORATION_ALLOWED_LOCATION_IDS,
         EXPLORATION_CURRENCY_REWARDS,
         EXPLORATION_ITEM_REWARDS,
@@ -245,6 +247,211 @@ def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, 
         "quantity_dropped": quantity,
         "quantity_remaining": remaining,
         "stack_removed": remaining == 0,
+    }
+
+
+def _validated_bank_rules() -> tuple[set[str], int | None]:
+    if not isinstance(BANK_RULES, dict):
+        logging.getLogger(__name__).error("Bank rules must be a mapping")
+        raise GameActionError("INTERNAL_ERROR", "银行配置异常", 500)
+    access_location_ids = BANK_RULES.get("access_location_ids")
+    max_stacks = BANK_RULES.get("max_stacks")
+    if (
+        not isinstance(access_location_ids, (set, frozenset))
+        or any(not isinstance(location_id, str) or not location_id for location_id in access_location_ids)
+        or (max_stacks is not None and (type(max_stacks) is not int or max_stacks < 1))
+    ):
+        logging.getLogger(__name__).error("Bank rules are invalid")
+        raise GameActionError("INTERNAL_ERROR", "银行配置异常", 500)
+    return set(access_location_ids), max_stacks
+
+
+def bank_is_accessible(location_id: str) -> bool:
+    access_location_ids, max_stacks = _validated_bank_rules()
+    return max_stacks is not None and location_id in access_location_ids
+
+
+def _execute_bank_transfer(
+    connection: sqlite3.Connection,
+    state: sqlite3.Row,
+    payload: dict,
+    direction: str,
+) -> dict:
+    access_location_ids, max_stacks = _validated_bank_rules()
+    if state["current_location_id"] not in access_location_ids:
+        raise GameActionError("ACTION_NOT_ALLOWED", "当前地点无法访问银行", 409)
+    if max_stacks is None:
+        raise GameActionError("ACTION_NOT_ALLOWED", "银行容量尚未配置", 409)
+
+    allowed_fields = {"stack_id", "quantity"}
+    unknown_fields = sorted(set(payload) - allowed_fields)
+    if unknown_fields:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "银行存取请求包含不支持的字段",
+            422,
+            [{"field": f"payload.{field}", "message": "字段不允许由客户端提交"} for field in unknown_fields],
+        )
+
+    stack_id = payload.get("stack_id")
+    if not isinstance(stack_id, str) or not stack_id.strip() or len(stack_id) > 128:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "必须提供有效的物品堆叠 ID",
+            422,
+            [{"field": "payload.stack_id", "message": "必须是 1 到 128 字符的字符串"}],
+        )
+    quantity = payload.get("quantity")
+    if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
+        raise GameActionError(
+            "VALIDATION_FAILED",
+            "存取数量必须是正整数",
+            422,
+            [{"field": "payload.quantity", "message": "必须是大于 0 的整数"}],
+        )
+
+    source_container = "inventory" if direction == "deposit" else "bank"
+    destination_container = "bank" if direction == "deposit" else "inventory"
+    stack = connection.execute(
+        """
+        SELECT id, item_id, quantity, metadata_json
+        FROM inventory_stacks
+        WHERE id = ? AND character_id = ? AND container_id = ?
+        """,
+        (stack_id, state["character_id"], source_container),
+    ).fetchone()
+    if stack is None:
+        name = "背包" if source_container == "inventory" else "银行"
+        raise GameActionError("CONTENT_NOT_FOUND", f"{name}物品堆叠不存在", 404)
+    if quantity > stack["quantity"]:
+        raise GameActionError("INSUFFICIENT_ITEMS", "物品数量不足", 422)
+
+    destination = connection.execute(
+        """
+        SELECT id, quantity
+        FROM inventory_stacks
+        WHERE character_id = ? AND container_id = ?
+          AND item_id = ? AND metadata_json = ?
+        """,
+        (state["character_id"], destination_container, stack["item_id"], stack["metadata_json"]),
+    ).fetchone()
+    destination_created = destination is None
+    destination_quantity = quantity
+    destination_stack_id = stack["id"]
+
+    if destination is not None:
+        destination_quantity += destination["quantity"]
+        if destination_quantity > MAX_SQLITE_INTEGER:
+            raise GameActionError("VALIDATION_FAILED", "物品堆叠数量超出可保存范围", 422)
+        connection.execute(
+            """
+            UPDATE inventory_stacks
+            SET quantity = ?, updated_at = ?
+            WHERE id = ? AND character_id = ? AND container_id = ?
+            """,
+            (
+                destination_quantity,
+                utc_now(),
+                destination["id"],
+                state["character_id"],
+                destination_container,
+            ),
+        )
+        destination_stack_id = destination["id"]
+    else:
+        bank_stack_count = connection.execute(
+            """
+            SELECT COUNT(*) FROM inventory_stacks
+            WHERE character_id = ? AND container_id = 'bank'
+            """,
+            (state["character_id"],),
+        ).fetchone()[0]
+        if destination_container == "bank" and bank_stack_count >= max_stacks:
+            raise GameActionError("CAPACITY_EXCEEDED", "银行容量不足", 422)
+
+        next_slot = connection.execute(
+            """
+            SELECT COALESCE(MAX(slot_index), -1) + 1
+            FROM inventory_stacks
+            WHERE character_id = ? AND container_id = ?
+            """,
+            (state["character_id"], destination_container),
+        ).fetchone()[0]
+        if quantity == stack["quantity"]:
+            connection.execute(
+                """
+                UPDATE inventory_stacks
+                SET container_id = ?, slot_index = ?, updated_at = ?
+                WHERE id = ? AND character_id = ? AND container_id = ?
+                """,
+                (
+                    destination_container,
+                    next_slot,
+                    utc_now(),
+                    stack["id"],
+                    state["character_id"],
+                    source_container,
+                ),
+            )
+        else:
+            destination_stack_id = str(uuid.uuid4())
+            now = utc_now()
+            connection.execute(
+                """
+                INSERT INTO inventory_stacks
+                (id, character_id, container_id, item_id, quantity, slot_index,
+                 metadata_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    destination_stack_id,
+                    state["character_id"],
+                    destination_container,
+                    stack["item_id"],
+                    quantity,
+                    next_slot,
+                    stack["metadata_json"],
+                    now,
+                    now,
+                ),
+            )
+
+    source_quantity = stack["quantity"] - quantity
+    if source_quantity:
+        connection.execute(
+            """
+            UPDATE inventory_stacks
+            SET quantity = ?, updated_at = ?
+            WHERE id = ? AND character_id = ? AND container_id = ?
+            """,
+            (source_quantity, utc_now(), stack["id"], state["character_id"], source_container),
+        )
+    elif destination is not None:
+        connection.execute(
+            """
+            DELETE FROM inventory_stacks
+            WHERE id = ? AND character_id = ? AND container_id = ?
+            """,
+            (stack["id"], state["character_id"], source_container),
+        )
+
+    connection.execute(
+        """
+        UPDATE game_states
+        SET state_version = state_version + 1, updated_at = ?
+        WHERE character_id = ?
+        """,
+        (utc_now(), state["character_id"]),
+    )
+    return {
+        "direction": direction,
+        "item_id": stack["item_id"],
+        "source_stack_id": stack["id"],
+        "destination_stack_id": destination_stack_id,
+        "quantity_moved": quantity,
+        "source_quantity_after": source_quantity,
+        "destination_quantity_after": destination_quantity,
+        "destination_stack_created": destination_created,
     }
 
 
@@ -536,6 +743,8 @@ def _write_action_log(
         "rest.start": "你完成了休息，状态已经恢复。",
         "inventory.sort": "你整理了背包中的物品顺序。",
         "inventory.drop": "你丢弃了背包中的物品。",
+        "bank.deposit": "你把物品存入了银行。",
+        "bank.withdraw": "你从银行取出了物品。",
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
@@ -601,6 +810,10 @@ def execute_action(
             result = _execute_inventory_sort(connection, state, action_payload)
         elif action == "inventory.drop":
             result = _execute_inventory_drop(connection, state, action_payload)
+        elif action == "bank.deposit":
+            result = _execute_bank_transfer(connection, state, action_payload, "deposit")
+        elif action == "bank.withdraw":
+            result = _execute_bank_transfer(connection, state, action_payload, "withdraw")
         elif action == "rest.start":
             result = _execute_rest(connection, state, action_payload)
         elif action == "travel.move":

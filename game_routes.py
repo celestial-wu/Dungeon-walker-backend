@@ -12,9 +12,9 @@ try:
     from .csrf import csrf_is_valid, csrf_token
     from .currency_service import ensure_wallet
     from .db import connect_db
-    from .game_service import GameActionError, execute_action
+    from .game_service import GameActionError, bank_is_accessible, execute_action
     from .game_state import (
-        ensure_game_state, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
+        ensure_game_state, load_container_stacks, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
     from .http_utils import error_response
@@ -23,15 +23,50 @@ except ImportError:
     from csrf import csrf_is_valid, csrf_token
     from currency_service import ensure_wallet
     from db import connect_db
-    from game_service import GameActionError, execute_action
+    from game_service import GameActionError, bank_is_accessible, execute_action
     from game_state import (
-        ensure_game_state, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
+        ensure_game_state, load_container_stacks, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
     from http_utils import error_response
 
 
 game_api_bp = Blueprint("game_api", __name__)
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/bank")
+@login_required
+def get_bank(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "银行查询不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if character is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        summary = connection.execute(
+            """
+            SELECT state_version, current_location_id
+            FROM game_states
+            WHERE character_id = ?
+            UNION ALL
+            SELECT 1, 'camp'
+            WHERE NOT EXISTS (
+                SELECT 1 FROM game_states WHERE character_id = ?
+            )
+            LIMIT 1
+            """,
+            (character_id, character_id),
+        ).fetchone()
+        if not bank_is_accessible(summary["current_location_id"]):
+            return error_response("ACTION_NOT_ALLOWED", "当前地点无法访问银行", 409)
+        rows = load_container_stacks(connection, character_id, "bank")
+    return jsonify({
+        "state_version": summary["state_version"],
+        "container_id": "bank",
+        "total_stacks": len(rows),
+        "bank": [serialize_inventory_stack(row) for row in rows],
+    })
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/state")

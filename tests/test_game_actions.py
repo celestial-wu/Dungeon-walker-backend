@@ -15,7 +15,7 @@ from unittest.mock import patch
 import game_service
 import main
 from currency_service import apply_currency_delta
-from game_catalog import EXPLORATION_CURRENCY_REWARDS, EXPLORATION_ITEM_REWARDS, ITEM_CATALOG
+from game_catalog import BANK_RULES, EXPLORATION_CURRENCY_REWARDS, EXPLORATION_ITEM_REWARDS, ITEM_CATALOG
 from game_state import serialize_item_catalog
 from inventory_service import grant_inventory_item
 
@@ -107,6 +107,121 @@ class GameActionTest(unittest.TestCase):
             json=body,
             headers=headers,
         )
+
+    def seed_inventory(self, item_id="old-coin", quantity=3, event_id="seed-inventory"):
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            result = grant_inventory_item(connection, self.character_id, item_id, quantity, event_id)
+            connection.commit()
+        return result
+
+    def get_bank(self):
+        return self.client.get(f"/api/v1/game/{self.character_id}/bank")
+
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 2}, clear=True)
+    def test_bank_deposit_withdraw_and_read_are_atomic_and_idempotent(self):
+        self.get_state()
+        seeded = self.seed_inventory(quantity=3)
+        token = self.get_state()["csrf_token"]
+        self.assertEqual(self.get_bank().json, {
+            "state_version": 1,
+            "container_id": "bank",
+            "total_stacks": 0,
+            "bank": [],
+        })
+
+        deposit = self.post_action(
+            {
+                "action": "bank.deposit",
+                "expected_state_version": 1,
+                "payload": {"stack_id": seeded["stack_id"], "quantity": 2},
+            },
+            "bank-deposit-1",
+            token,
+        )
+        self.assertEqual(deposit.status_code, 200, deposit.json)
+        self.assertEqual(deposit.json["result"]["quantity_moved"], 2)
+        self.assertEqual(deposit.json["state_version"], 2)
+        bank = self.get_bank()
+        self.assertEqual(bank.status_code, 200, bank.json)
+        self.assertEqual(bank.json["bank"][0]["quantity"], 2)
+        self.assertEqual(self.client.get(self.inventory_url).json["inventory"][0]["quantity"], 1)
+
+        replay = self.post_action(
+            {
+                "action": "bank.deposit",
+                "expected_state_version": 1,
+                "payload": {"stack_id": seeded["stack_id"], "quantity": 2},
+            },
+            "bank-deposit-1",
+            token,
+        )
+        self.assertEqual(replay.json, deposit.json)
+
+        bank_stack_id = bank.json["bank"][0]["id"]
+        withdraw = self.post_action(
+            {
+                "action": "bank.withdraw",
+                "expected_state_version": 2,
+                "payload": {"stack_id": bank_stack_id, "quantity": 1},
+            },
+            "bank-withdraw-1",
+            token,
+        )
+        self.assertEqual(withdraw.status_code, 200, withdraw.json)
+        self.assertEqual(withdraw.json["result"]["destination_quantity_after"], 2)
+        self.assertEqual(self.get_bank().json["bank"][0]["quantity"], 1)
+        self.assertEqual(self.client.get(self.inventory_url).json["inventory"][0]["quantity"], 2)
+        self.assertEqual(len(self.get_state()["logs"]), 2)
+
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    def test_bank_capacity_and_invalid_requests_leave_assets_unchanged(self):
+        self.get_state()
+        first = self.seed_inventory("old-coin", 1, "seed-first")
+        second = self.seed_inventory("trail-ration", 1, "seed-second")
+        token = self.get_state()["csrf_token"]
+        deposit = self.post_action(
+            {
+                "action": "bank.deposit",
+                "expected_state_version": 1,
+                "payload": {"stack_id": first["stack_id"], "quantity": 1},
+            },
+            "bank-capacity-first",
+            token,
+        )
+        self.assertEqual(deposit.status_code, 200, deposit.json)
+        before = self.get_state()
+        blocked = self.post_action(
+            {
+                "action": "bank.deposit",
+                "expected_state_version": 2,
+                "payload": {"stack_id": second["stack_id"], "quantity": 1},
+            },
+            "bank-capacity-second",
+            token,
+        )
+        self.assertEqual(blocked.status_code, 422, blocked.json)
+        self.assertEqual(blocked.json["error"]["code"], "CAPACITY_EXCEEDED")
+        self.assertEqual(self.get_state(), before)
+
+        invalid = self.post_action(
+            {
+                "action": "bank.withdraw",
+                "expected_state_version": 2,
+                "payload": {"stack_id": "missing", "quantity": 1, "item_id": "old-coin"},
+            },
+            "bank-invalid",
+            token,
+        )
+        self.assertEqual(invalid.status_code, 422, invalid.json)
+        self.assertEqual(invalid.json["error"]["code"], "VALIDATION_FAILED")
+        self.assertEqual(self.get_state(), before)
+
+    def test_bank_is_disabled_until_access_and_capacity_are_configured(self):
+        self.get_state()
+        response = self.get_bank()
+        self.assertEqual(response.status_code, 409, response.json)
+        self.assertEqual(response.json["error"]["code"], "ACTION_NOT_ALLOWED")
 
     def test_action_requires_csrf_token(self):
         state = self.get_state()

@@ -275,6 +275,15 @@
 - `limit` 默认为 50，范围为 1 至 100。下一页用 `after` 传回完整的 `next_cursor`。末页游标为 `null`。无效游标、其他角色或其他容器的堆叠返回 422。角色状态版本变化后，旧游标返回 409 `STATE_VERSION_CONFLICT`，客户端应重新读取第一页。
 - `/state` 默认仍返回全部背包堆叠。冒险页同步状态时使用 `include_inventory=0` 省略 `state.inventory`，在打开背包时单独加载。两种接口均保留整数金额和数量。超过 JavaScript 安全整数上限的值另附 `currency.copper_total_text` 或堆叠的 `quantity_text`，供页面精确显示。
 
+#### 银行存取
+
+`GET /api/v1/game/<character_id>/bank`
+
+- 仅角色主人可读，并且当前地点必须在 `BANK_RULES.access_location_ids` 中。返回 `state_version`、`container_id`、`total_stacks` 和银行堆叠。查询不会创建游戏状态或钱包。
+- `bank.deposit` 从 `inventory` 容器移动数量到 `bank` 容器。`bank.withdraw` 执行相反移动。服务端校验来源堆叠所有权、正整数数量、同物品和 metadata 的合并，以及 `BANK_RULES.max_stacks` 堆叠数量上限。
+- 存取成功后递增状态版本并写入日志，动作幂等表保证重放不重复移动。现有 `inventory_stacks.container_id` 已支持银行容器，无需新增迁移。
+- `BANK_RULES` 默认没有访问地点且容量未配置，因此银行功能默认关闭。物品重量、绑定、容量换算和正式银行地点待产品确认。
+
 ### 8.3 动作入口
 
 `POST /api/v1/game/<character_id>/actions`
@@ -557,6 +566,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - [x] 只读物品展示目录提供版本、名称和类别，背包显示服务端文案并兼容未收录的物品 ID。
 - [x] 探索可按地点及结果配置物品奖励，支持入包、日志追溯、并发版本校验、重试和事务回滚。默认未启用正式掉落。
 - [x] 探索可按地点及结果配置货币奖励，支持钱包、账本、日志追溯、并发版本校验、重试和事务回滚。默认未启用正式奖励。
+- [x] 银行存取复用容器堆叠，支持地点和堆叠容量配置、同质堆叠合并、状态版本、日志和幂等重放。正式银行地点、重量和容量规则待确认。
 - [ ] 物品来源、初始资产、银行访问地点和正式物品目录待确认，暂不从旧浏览器演示数据导入。
 
 验收：

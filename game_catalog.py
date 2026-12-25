@@ -98,3 +98,10 @@ EXPLORATION_ITEM_REWARDS: dict[tuple[str, str], dict] = {}
 # (location_id, result_id) -> {"delta_copper": ...}.
 # No live rewards until the economic rules have been confirmed.
 EXPLORATION_CURRENCY_REWARDS: dict[tuple[str, str], dict] = {}
+
+# Bank rules remain disabled until the access location and capacity are confirmed.
+# Enable with both a non-empty access_location_ids set and a positive max_stacks.
+BANK_RULES = {
+    "access_location_ids": set(),
+    "max_stacks": None,
+}
