@@ -275,6 +275,12 @@
 - `limit` 默认为 50，范围为 1 至 100。下一页用 `after` 传回完整的 `next_cursor`。末页游标为 `null`。无效游标、其他角色或其他容器的堆叠返回 422。角色状态版本变化后，旧游标返回 409 `STATE_VERSION_CONFLICT`，客户端应重新读取第一页。
 - `/state` 默认仍返回全部背包堆叠。冒险页同步状态时使用 `include_inventory=0` 省略 `state.inventory`，在打开背包时单独加载。两种接口均保留整数金额和数量。超过 JavaScript 安全整数上限的值另附 `currency.copper_total_text` 或堆叠的 `quantity_text`，供页面精确显示。
 
+#### 背包使用物品
+
+- `ITEM_USE_RULES` 默认留空。首版支持对当前角色恢复生命值。只有目录内且配置有效的背包堆叠才在 `/state` 和 `/inventory` 返回 `use.heal_hp`，表示单件最多恢复的点数。银行和只读物品展示目录不返回使用信息。
+- `inventory.use` 的 `payload` 只接受 `stack_id` 与整数 `quantity: 1`。服务端从角色背包读取物品 ID，忽略堆叠 metadata 中的效果信息。服务端配置只接受一个正整数 `heal_hp`，上限为 JavaScript 最大安全整数。未配置或已满血时返回 409 `ACTION_NOT_ALLOWED`，不消耗物品。
+- 当前沿用休息的生命值边界，生命值为 0 时也可恢复，最多恢复到角色的生命上限。倒地规则留待战斗阶段确认。临时生命、伤势、时间和钱包不变。消耗最后一件时删除该堆叠。动作结果和日志明细包含 `stack_id`、`item_id`、`quantity_used`、`quantity_remaining`、`stack_removed`、`hp_before`、`hp_after` 和实际恢复量 `hp_restored`。剩余数量超过 JavaScript 安全整数时附带 `quantity_remaining_text`。
+
 #### 银行存取
 
 `GET /api/v1/game/<character_id>/bank`
@@ -565,6 +571,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - [x] 可信物品发放事务服务支持堆叠合并、metadata 区分和业务事件幂等。
 - [x] `inventory.drop` 支持服务端校验的部分丢弃和整堆删除，写入状态版本与日志并支持幂等重放。
 - [x] 背包面板支持按数量或整组丢弃。确认前显示剩余数量和不可撤销提示，状态版本变化时取消旧确认。服务端在日志中记录物品名称或原 ID 和实际丢弃数量，丢弃不发放货币。
+- [x] 背包支持预览并确认使用一件恢复生命的物品。服务端在同一事务中扣减物品、更新生命值和版本、记录日志与幂等结果。版本变化需重新确认，正式物品效果待定。
 - [x] 只读物品展示目录提供版本、名称和类别，背包显示服务端文案并兼容未收录的物品 ID。
 - [x] 探索可按地点及结果配置物品奖励，支持入包、日志追溯、并发版本校验、重试和事务回滚。默认未启用正式掉落。
 - [x] 探索可按地点及结果配置货币奖励，支持钱包、账本、日志追溯、并发版本校验、重试和事务回滚。默认未启用正式奖励。

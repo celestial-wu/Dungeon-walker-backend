@@ -52,7 +52,7 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - `GET /api/v1/game/<character_id>/currency-ledger` 读取角色自己的货币流水，使用 `limit`（默认 50，最大 100）和 `before` 游标向更早记录翻页。流水使用数据库事务序号稳定排序。
 - `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
 
-冒险动作目前包括 `inventory.drop`、`exploration.start`、`bank.deposit` 和 `bank.withdraw`。`inventory.drop` 请求体使用 `payload.stack_id` 和正整数 `payload.quantity`，服务端只允许丢弃当前角色背包中的堆叠，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
+背包动作包括 `inventory.sort`、`inventory.use` 和 `inventory.drop`。`inventory.use` 只接受当前角色背包中的 `payload.stack_id` 和整数 `payload.quantity = 1`，恢复量由服务端决定。`inventory.drop` 使用 `payload.stack_id` 和正整数 `payload.quantity`，部分丢弃会保留剩余数量，整堆丢弃会删除堆叠。
 
 银行动作包括 `bank.deposit` 和 `bank.withdraw`。两者都只接受 `payload.stack_id` 与正整数 `payload.quantity`，服务端会校验当前地点、角色所有权、来源容器、数量和银行堆叠容量。同物品且 metadata 相同的目标堆叠会合并，存取、状态版本和日志在同一事务中完成，重复请求只返回首次结果。
 
@@ -110,6 +110,23 @@ EXPLORATION_CURRENCY_REWARDS = {
 接口返回 `inventory`、`total_stacks`、`currency`、`state_version`、`has_more` 和 `next_cursor`。仅查询背包不会初始化冒险状态或钱包。若翻页时收到 409 `STATE_VERSION_CONFLICT`，应丢弃旧游标并从第一页重新读取。面板会自动处理这一情况。
 
 在后端目录运行 `.\venv\Scripts\python.exe -m unittest tests.test_game_actions -k inventory -v` 可验证跨账号隔离、翻页、排序和丢弃等行为。
+
+## 验证背包使用物品
+
+正式物品效果尚未确定，`game_catalog.py` 的 `ITEM_USE_RULES` 默认留空。背包只为已配置的物品显示使用按钮。运行 `.\venv\Scripts\python.exe -B -m unittest discover -s tests -k inventory_use -v` 可直接验证接口，无需修改配置。
+
+页面验收时，可在本地开发环境的 `game_catalog.py` **末尾**临时追加下方三行，重启后端。该示例会让营地探索固定触发小陷阱，请使用满血、空背包的 1 级测试角色。
+
+~~~python
+ITEM_USE_RULES["healing-potion"] = {"heal_hp": 3}
+EXPLORATION_ITEM_REWARDS[("camp", "minor_hazard")] = {"item_id": "healing-potion", "quantity": 2}
+EXPLORATION_RULES["camp"]["results"] = [r for r in EXPLORATION_RULES["camp"]["results"] if r["id"] == "minor_hazard"]
+~~~
+
+1. 在冒险者营地探索一次，确认损失 2 点生命值并获得 2 瓶治疗药水。
+2. 打开“背包”，点击“使用 · 恢复 2 点生命”。弹窗应显示预计恢复至上限且本组剩余 1 件。取消或按 Esc 后，生命值和数量不变。
+3. 再次打开并点击“确认使用”。核对生命值已满、药水剩 1 瓶、伤势未变。此时按钮显示“生命值已满”且不可点击。刷新后结果应保留，冒险日志只增加一条使用记录。
+4. 验收后删除临时追加的三行并重启后端。恢复配置不会撤销测试角色已获得的物品、经验和伤势。
 
 ## 验证背包整理
 

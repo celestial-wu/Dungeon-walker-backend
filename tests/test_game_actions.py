@@ -15,13 +15,22 @@ from unittest.mock import patch
 import game_service
 import main
 from currency_service import apply_currency_delta
-from game_catalog import BANK_RULES, EXPLORATION_CURRENCY_REWARDS, EXPLORATION_ITEM_REWARDS, ITEM_CATALOG
+from game_catalog import BANK_RULES, EXPLORATION_CURRENCY_REWARDS, EXPLORATION_ITEM_REWARDS, ITEM_CATALOG, ITEM_USE_RULES
 from game_state import serialize_item_catalog
 from inventory_service import grant_inventory_item
 
 
 CLUE_REWARDS = {("camp", "useful_clue"): {"item_id": "field-notes", "quantity": 2}}
 CURRENCY_REWARDS = {("camp", "useful_clue"): {"delta_copper": 25}}
+POTION_RULES = {"healing-potion": {"heal_hp": 3}}
+
+
+def use_item(stack_id, version=1, **fields):
+    return {
+        "action": "inventory.use",
+        "expected_state_version": version,
+        "payload": {"stack_id": stack_id, "quantity": 1, **fields},
+    }
 
 
 def explore_camp(version=1, **fields):
@@ -705,6 +714,167 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(stale.json["error"]["code"], "STATE_VERSION_CONFLICT")
         self.assertEqual(self.get_state(), current)
 
+    def injured_with_potions(self, quantity=2):
+        self.get_state()
+        self.seed_inventory("healing-potion", quantity)
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                "UPDATE game_states SET hp_current = hp_current - 5, hp_temporary = 2, injuries = 1 "
+                "WHERE character_id = ?", (self.character_id,),
+            )
+        return self.get_state()
+
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_heals_once_caps_and_removes_last_item(self):
+        initial = self.injured_with_potions()
+        stack = initial["state"]["inventory"][0]
+        maximum = initial["state"]["hp"]["maximum"]
+        self.assertEqual(stack["use"], {"heal_hp": 3})
+        self.assertEqual(self.client.get(self.inventory_url).json["inventory"], [stack])
+        self.assertEqual(serialize_item_catalog()["items"]["healing-potion"], {"name": "治疗药水", "type": "消耗品"})
+
+        body = use_item(stack["id"])
+        first = self.post_action(body, "first", initial["csrf_token"])
+        self.assertEqual(first.status_code, 200, first.json)
+        self.assertEqual(first.json["state_version"], 2)
+        self.assertEqual(first.json["result"], {
+            "stack_id": stack["id"], "item_id": "healing-potion", "quantity_used": 1,
+            "quantity_remaining": 1, "stack_removed": False,
+            "hp_before": maximum - 5, "hp_after": maximum - 2, "hp_restored": 3,
+            "message": "你使用了治疗药水 × 1，恢复了 3 点生命值。",
+        })
+        self.assertEqual(first.json["logs"][0]["detail"], {"action": "inventory.use", **first.json["result"]})
+        self.assertEqual(self.post_action(body, "first", initial["csrf_token"]).json, first.json)
+        current = self.get_state()
+        self.assertEqual(current["state"]["inventory"], [{**stack, "quantity": 1}])
+        self.assertEqual(current["state"]["hp"]["current"], maximum - 2)
+        self.assertEqual(current["logs"], first.json["logs"])
+
+        last = self.post_action(use_item(stack["id"], 2), "last", initial["csrf_token"])
+        self.assertEqual(last.status_code, 200, last.json)
+        self.assertTrue(last.json["result"]["stack_removed"])
+        self.assertEqual(last.json["result"]["quantity_remaining"], 0)
+        self.assertEqual(last.json["result"]["hp_restored"], 2)
+        self.assertEqual(last.json["logs"][0]["message"], "你使用了治疗药水 × 1，恢复了 2 点生命值。")
+        self.assertEqual(self.post_action(body, "first", initial["csrf_token"]).json, first.json)
+        final = self.get_state()
+        self.assertEqual(final["state"], {
+            **initial["state"], "version": 3, "inventory": [], "hp": {**initial["state"]["hp"], "current": maximum},
+        })
+        self.assertEqual(len(final["logs"]), 2)
+
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_at_zero_hp_only_consumes_selected_stack_and_ignores_metadata(self):
+        initial = self.injured_with_potions()
+        original = initial["state"]["inventory"][0]
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("UPDATE game_states SET hp_current = 0 WHERE character_id = ?", (self.character_id,))
+            selected = grant_inventory_item(
+                connection, self.character_id, "healing-potion", 1, "special", {"heal_hp": 999},
+            )
+            connection.commit()
+        preview = self.client.get(self.inventory_url).json["inventory"][1]
+        self.assertEqual(preview["use"], {"heal_hp": 3})
+        response = self.post_action(use_item(selected["stack_id"]), "zero", initial["csrf_token"])
+        self.assertEqual(response.status_code, 200, response.json)
+        current = self.get_state()["state"]
+        self.assertEqual(current["hp"]["current"], 3)
+        self.assertEqual(current["inventory"], [original])
+
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_full_hp_and_unconfigured_items_do_not_consume(self):
+        potion = self.seed_inventory("healing-potion")["stack_id"]
+        ration = self.seed_inventory("trail-ration", 1, "ration")["stack_id"]
+        initial = self.get_state()
+        self.assertNotIn("use", initial["state"]["inventory"][1])
+        for stack_id in (potion, ration):
+            response = self.post_action(use_item(stack_id), stack_id, initial["csrf_token"])
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json["error"]["code"], "ACTION_NOT_ALLOWED")
+        self.assertEqual(self.get_state(), initial)
+
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_rejects_invalid_quantity_forged_effect_and_target(self):
+        initial = self.injured_with_potions()
+        stack_id = initial["state"]["inventory"][0]["id"]
+        invalid = [{"stack_id": stack_id}, {"quantity": 1}]
+        invalid.extend({"stack_id": stack_id, "quantity": value} for value in (True, -1, 0, 1.5, "1", 2, 3))
+        for field in ("item_id", "target_id", "heal_hp", "hp_after", "metadata"):
+            invalid.append({"stack_id": stack_id, "quantity": 1, field: "forged"})
+        for index, payload in enumerate(invalid):
+            with self.subTest(payload=payload):
+                body = {**use_item(stack_id), "payload": payload}
+                response = self.post_action(body, f"invalid-{index}", initial["csrf_token"])
+                self.assertEqual(response.status_code, 422, response.json)
+        self.assertEqual(self.get_state(), initial)
+
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 2}, clear=True)
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_requires_owned_backpack_stack(self):
+        other = main.app.test_client()
+        other.post("/api/v1/auth/register", json={"username": "other_user", "password": "test-pass"})
+        other_id = other.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        initial = self.injured_with_potions()
+        stack_id = initial["state"]["inventory"][0]["id"]
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            foreign = grant_inventory_item(connection, other_id, "healing-potion", 1, "foreign")
+            connection.execute("UPDATE inventory_stacks SET container_id = 'bank' WHERE id = ?", (stack_id,))
+            connection.commit()
+        bank = self.get_bank().json
+        self.assertNotIn("use", bank["bank"][0])
+        before = self.get_state()
+        for wrong_id in (stack_id, foreign["stack_id"], "missing"):
+            response = self.post_action(use_item(wrong_id), wrong_id, initial["csrf_token"])
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(response.json["error"]["code"], "CONTENT_NOT_FOUND")
+        self.assertEqual(self.get_bank().json, bank)
+        self.assertEqual(self.get_state(), before)
+        self.assertEqual(other.get(f"/api/v1/game/{other_id}/inventory").json["inventory"][0]["quantity"], 1)
+
+    @patch.dict(ITEM_USE_RULES, {}, clear=True)
+    def test_inventory_use_disabled_and_invalid_rules_do_not_advertise_or_settle(self):
+        initial = self.injured_with_potions()
+        stack = initial["state"]["inventory"][0]
+        self.assertNotIn("use", stack)
+        body = use_item(stack["id"])
+        disabled = self.post_action(body, "disabled", initial["csrf_token"])
+        self.assertEqual(disabled.status_code, 409)
+        invalid = [None, {}, {"heal_hp": 3, "extra": True}]
+        invalid.extend({"heal_hp": amount} for amount in (False, True, -1, 0, 1.5, "3", 2**53))
+        for rule in invalid:
+            with self.subTest(rule=rule), patch.dict(ITEM_USE_RULES, {"healing-potion": rule}):
+                with self.assertLogs("game_service", level="ERROR"):
+                    response = self.post_action(body, "invalid", initial["csrf_token"])
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(self.get_state(), initial)
+
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_rolls_back_on_log_failure_then_allows_retry(self):
+        initial = self.injured_with_potions(1)
+        body = use_item(initial["state"]["inventory"][0]["id"])
+        with patch.object(game_service, "_write_action_log", side_effect=RuntimeError("log failed")):
+            with self.assertRaisesRegex(RuntimeError, "log failed"):
+                self.post_action(body, "retry", initial["csrf_token"])
+        self.assertEqual(self.get_state(), initial)
+        retry = self.post_action(body, "retry", initial["csrf_token"])
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(self.get_state()["state"]["inventory"], [])
+
+    @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    def test_inventory_use_concurrent_requests_consume_one_and_preserve_exact_quantity(self):
+        amount = 2**63 - 1
+        initial = self.injured_with_potions(amount)
+        body = use_item(initial["state"]["inventory"][0]["id"])
+        self.assert_one_concurrent_action(body)
+        current = self.get_state()
+        self.assertEqual(current["state"]["hp"]["current"], initial["state"]["hp"]["current"] + 3)
+        self.assertEqual(current["state"]["inventory"][0]["quantity"], amount - 1)
+        self.assertEqual(current["state"]["version"], 2)
+        self.assertEqual(len(current["logs"]), 1)
+        self.assertEqual(current["logs"][0]["detail"]["quantity_remaining_text"], str(amount - 1))
+
     def test_inventory_drop_supports_partial_and_full_stack_removal_idempotently(self):
         initial = self.get_state()
         with sqlite3.connect(self.path) as connection:
@@ -1168,10 +1338,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(overflow.status_code, 422)
         self.assertEqual(self.get_state(), before)
 
-    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
-    def test_exploration_item_concurrent_actions_at_same_version_grant_once(self):
-        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
-        initial = self.get_state()
+    def assert_one_concurrent_action(self, body):
         barrier = threading.Barrier(2)
         with closing(main.connect_db()) as connection:
             owner = connection.execute("SELECT owner_id FROM characters WHERE id = ?", (self.character_id,)).fetchone()[0]
@@ -1181,8 +1348,7 @@ class GameActionTest(unittest.TestCase):
                 barrier.wait(timeout=5)
                 try:
                     game_service.execute_action(
-                        connection, self.character_id, owner, explore_camp(initial["state"]["version"]), key,
-                        random_source=lambda: 0.9,
+                        connection, self.character_id, owner, body, key, random_source=lambda: 0.9,
                     )
                 except game_service.GameActionError as error:
                     return error.code
@@ -1190,6 +1356,11 @@ class GameActionTest(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             self.assertCountEqual(pool.map(settle, ("a", "b")), ["ok", "STATE_VERSION_CONFLICT"])
+
+    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
+    def test_exploration_item_concurrent_actions_at_same_version_grant_once(self):
+        initial = self.get_state()
+        self.assert_one_concurrent_action(explore_camp(initial["state"]["version"]))
         current = self.get_state()
         self.assertEqual(current["state"]["inventory"][0]["quantity"], 2)
         self.assertEqual(current["state"]["character"]["experience_points"], 15)

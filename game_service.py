@@ -20,6 +20,7 @@ try:
         EXPLORATION_ITEM_REWARDS,
         EXPLORATION_RULES,
         ITEM_CATALOG,
+        ITEM_USE_RULES,
         MAX_INJURIES,
         REST_ALLOWED_LOCATION_IDS,
         REST_RULES,
@@ -27,6 +28,7 @@ try:
         TRAVEL_LOCATIONS,
         TRAVEL_ROUTES,
         TRAVEL_RULES,
+        item_heal_hp,
     )
     from .game_state import MAX_JS_SAFE_INTEGER, ensure_game_state, load_owned_character, state_with_hp_maximum
     from .inventory_service import InventoryError, grant_inventory_item
@@ -41,6 +43,7 @@ except ImportError:
         EXPLORATION_ITEM_REWARDS,
         EXPLORATION_RULES,
         ITEM_CATALOG,
+        ITEM_USE_RULES,
         MAX_INJURIES,
         REST_ALLOWED_LOCATION_IDS,
         REST_RULES,
@@ -48,6 +51,7 @@ except ImportError:
         TRAVEL_LOCATIONS,
         TRAVEL_ROUTES,
         TRAVEL_RULES,
+        item_heal_hp,
     )
     from game_state import MAX_JS_SAFE_INTEGER, ensure_game_state, load_owned_character, state_with_hp_maximum
     from inventory_service import InventoryError, grant_inventory_item
@@ -173,13 +177,15 @@ def _execute_inventory_sort(connection: sqlite3.Connection, state: sqlite3.Row, 
     return {"stack_ids": requested_ids}
 
 
-def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, payload: dict) -> dict:
+def _load_inventory_selection(
+    connection: sqlite3.Connection, character_id: str, payload: dict, operation: str,
+) -> tuple[sqlite3.Row, int]:
     allowed_fields = {"stack_id", "quantity"}
     unknown_fields = sorted(set(payload) - allowed_fields)
     if unknown_fields:
         raise GameActionError(
             "VALIDATION_FAILED",
-            "丢弃请求包含不支持的字段",
+            f"{operation}请求包含不支持的字段",
             422,
             [{"field": f"payload.{field}", "message": "字段不允许由客户端提交"} for field in unknown_fields],
         )
@@ -196,24 +202,29 @@ def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, 
     if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1:
         raise GameActionError(
             "VALIDATION_FAILED",
-            "丢弃数量必须是正整数",
+            f"{operation}数量必须是正整数",
             422,
             [{"field": "payload.quantity", "message": "必须是大于 0 的整数"}],
         )
 
     stack = connection.execute(
         """
-        SELECT id, item_id, quantity, metadata_json
+        SELECT id, item_id, quantity
         FROM inventory_stacks
         WHERE id = ? AND character_id = ? AND container_id = 'inventory'
         """,
-        (stack_id, state["character_id"]),
+        (stack_id, character_id),
     ).fetchone()
     if stack is None:
         raise GameActionError("CONTENT_NOT_FOUND", "背包物品堆叠不存在", 404)
     if quantity > stack["quantity"]:
         raise GameActionError("INSUFFICIENT_ITEMS", "背包物品数量不足", 422)
+    return stack, quantity
 
+
+def _consume_inventory_stack(
+    connection: sqlite3.Connection, character_id: str, stack: sqlite3.Row, quantity: int,
+) -> int:
     remaining = stack["quantity"] - quantity
     if remaining:
         connection.execute(
@@ -222,7 +233,7 @@ def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, 
             SET quantity = ?, updated_at = ?
             WHERE id = ? AND character_id = ? AND container_id = 'inventory'
             """,
-            (remaining, utc_now(), stack_id, state["character_id"]),
+            (remaining, utc_now(), stack["id"], character_id),
         )
     else:
         connection.execute(
@@ -230,9 +241,14 @@ def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, 
             DELETE FROM inventory_stacks
             WHERE id = ? AND character_id = ? AND container_id = 'inventory'
             """,
-            (stack_id, state["character_id"]),
+            (stack["id"], character_id),
         )
+    return remaining
 
+
+def _execute_inventory_drop(connection: sqlite3.Connection, state: dict, payload: dict) -> dict:
+    stack, quantity = _load_inventory_selection(connection, state["character_id"], payload, "丢弃")
+    remaining = _consume_inventory_stack(connection, state["character_id"], stack, quantity)
     connection.execute(
         """
         UPDATE game_states
@@ -243,13 +259,58 @@ def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, 
     )
     item_name = ITEM_CATALOG.get(stack["item_id"], {}).get("name", stack["item_id"])
     return {
-        "stack_id": stack_id,
+        "stack_id": stack["id"],
         "item_id": stack["item_id"],
         "quantity_dropped": quantity,
         "quantity_remaining": remaining,
         "stack_removed": remaining == 0,
         "message": f"你丢弃了{item_name} × {quantity}。",
     }
+
+
+def _execute_inventory_use(connection: sqlite3.Connection, state: dict, payload: dict) -> dict:
+    stack, quantity = _load_inventory_selection(connection, state["character_id"], payload, "使用")
+    if quantity != 1:
+        raise GameActionError(
+            "VALIDATION_FAILED", "每次只能使用一件物品", 422,
+            [{"field": "payload.quantity", "message": "必须为 1"}],
+        )
+    item_id = stack["item_id"]
+    heal_hp = item_heal_hp(item_id)
+    if heal_hp is None:
+        if isinstance(ITEM_USE_RULES, dict) and item_id not in ITEM_USE_RULES:
+            raise GameActionError("ACTION_NOT_ALLOWED", "该物品暂不可使用", 409)
+        logging.getLogger(__name__).error("Invalid item use rule for %s", item_id)
+        raise GameActionError("INTERNAL_ERROR", "物品使用配置异常，本次未消耗物品", 500)
+
+    before = state["hp_current"]
+    after = min(state["hp_maximum"], before + heal_hp)
+    if after <= before:
+        raise GameActionError("ACTION_NOT_ALLOWED", "生命值已满，无需使用该物品", 409)
+
+    remaining = _consume_inventory_stack(connection, state["character_id"], stack, quantity)
+    connection.execute(
+        """
+        UPDATE game_states
+        SET hp_current = ?, state_version = state_version + 1, updated_at = ?
+        WHERE character_id = ?
+        """,
+        (after, utc_now(), state["character_id"]),
+    )
+    result = {
+        "stack_id": stack["id"],
+        "item_id": item_id,
+        "quantity_used": quantity,
+        "quantity_remaining": remaining,
+        "stack_removed": remaining == 0,
+        "hp_before": before,
+        "hp_after": after,
+        "hp_restored": after - before,
+        "message": f"你使用了{ITEM_CATALOG[item_id]['name']} × {quantity}，恢复了 {after - before} 点生命值。",
+    }
+    if remaining > MAX_JS_SAFE_INTEGER:
+        result["quantity_remaining_text"] = str(remaining)
+    return result
 
 
 def _validated_bank_rules() -> tuple[set[str], int | None]:
@@ -749,7 +810,7 @@ def _write_action_log(
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
-    elif action in ("exploration.start", "inventory.drop"):
+    elif action in ("exploration.start", "inventory.drop", "inventory.use"):
         messages[action] = result["message"]
     connection.execute(
         """
@@ -811,6 +872,8 @@ def execute_action(
             result = _execute_inventory_sort(connection, state, action_payload)
         elif action == "inventory.drop":
             result = _execute_inventory_drop(connection, state, action_payload)
+        elif action == "inventory.use":
+            result = _execute_inventory_use(connection, state, action_payload)
         elif action == "bank.deposit":
             result = _execute_bank_transfer(connection, state, action_payload, "deposit")
         elif action == "bank.withdraw":

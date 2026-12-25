@@ -7,10 +7,10 @@ import sqlite3
 
 try:
     from .db import utc_now
-    from .game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS
+    from .game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
 except ImportError:
     from db import utc_now
-    from game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS
+    from game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
 
 
 LOCATION_NAMES = {location_id: data["name"] for location_id, data in TRAVEL_LOCATIONS.items()}
@@ -150,6 +150,10 @@ def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
     definition = ITEM_CATALOG.get(stack["item_id"])
     if definition is not None:
         item["display"] = _item_display(definition)
+    if stack["container_id"] == "inventory":
+        heal_hp = item_heal_hp(stack["item_id"])
+        if heal_hp is not None:
+            item["use"] = {"heal_hp": heal_hp}
     if stack["quantity"] > MAX_JS_SAFE_INTEGER:
         item["quantity_text"] = str(stack["quantity"])
     return item

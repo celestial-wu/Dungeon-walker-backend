@@ -14,6 +14,23 @@ ITEM_CATALOG = {
 }
 
 
+# Only explicitly configured items can restore HP. No live effects yet.
+ITEM_USE_RULES: dict[str, dict] = {}
+
+
+def item_heal_hp(item_id: str) -> int | None:
+    """Use the same validated amount for the bag preview and settlement."""
+    if not isinstance(ITEM_USE_RULES, dict):
+        return None
+    rule = ITEM_USE_RULES.get(item_id)
+    if item_id not in ITEM_CATALOG or not isinstance(rule, dict) or set(rule) != {"heal_hp"}:
+        return None
+    amount = rule["heal_hp"]
+    if type(amount) is not int or not 1 <= amount <= 2**53 - 1:
+        return None
+    return amount
+
+
 # These values follow the current browser demo until product rules are confirmed.
 REST_RULES = {
     "short": {
