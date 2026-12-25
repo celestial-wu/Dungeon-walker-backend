@@ -111,6 +111,26 @@ EXPLORATION_CURRENCY_REWARDS = {
 
 在后端目录运行 `.\venv\Scripts\python.exe -m unittest tests.test_game_actions -k inventory -v` 可验证跨账号隔离、翻页、排序和丢弃等行为。
 
+## 验证背包整理
+
+打开冒险页的“背包”，选择整理方式并点击“整理背包”。至少需要两组物品。整理会自动读取剩余分页，不需要手动点“加载更多”。背包顺序保存在服务端，物品数量、分组、银行物品和铜币余额保持不变。
+
+- “按类别和名称”先按中文类别、再按名称排列。未收录的物品放在末尾，按物品 ID 排列。
+- “按数量从多到少”按每组的实际数量降序排列。两种方式都会保留排序条件相同的物品组之间的原有顺序。
+- 顺序改变后刷新页面，核对顺序与冒险日志。再次按相同方式整理时，页面会提示顺序已符合要求，不会重复写日志。
+
+若测试角色缺少物品，可在本地开发环境临时将 `game_catalog.py` 的 `EXPLORATION_ITEM_REWARDS` 设为下方配置。重启后端，使用空背包的测试角色在营地探索一次，前往河谷再探索一次。按类别整理后旧铜币在前，按数量整理后残页线索在前。验收后恢复原配置。
+
+~~~python
+EXPLORATION_ITEM_REWARDS = {
+    (location, result["id"]): {"item_id": item_id, "quantity": quantity}
+    for location, item_id, quantity in (("camp", "field-notes", 3), ("river", "old-coin", 1))
+    for result in EXPLORATION_RULES[location]["results"]
+}
+~~~
+
+接口测试无需手动配置物品。在后端目录运行 `.\venv\Scripts\python.exe -B -m unittest discover -s tests -k inventory_sort -v` 即可验证。
+
 ## 验证背包丢弃
 
 丢弃会永久移除物品，不会返还铜币。请使用测试角色和可消耗的物品。背包为空时，可按“验证探索物品奖励”准备两份残页线索。丢弃不需要开启银行。

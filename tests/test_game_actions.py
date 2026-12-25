@@ -636,6 +636,75 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual([stack["id"] for stack in refreshed["state"]["inventory"]], ["stack-owned"])
         self.assertEqual(refreshed["logs"], [])
 
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    def test_inventory_sort_requires_all_pages_and_leaves_bank_and_items_intact(self):
+        token = self.get_state()["csrf_token"]
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for index in range(21):
+                grant_inventory_item(connection, self.character_id, "ore", index + 1, f"ore-{index}", {"grade": index})
+            connection.commit()
+        bank_id = self.seed_inventory("field-notes")["stack_id"]
+        deposit = self.post_action({
+            "action": "bank.deposit", "expected_state_version": 1,
+            "payload": {"stack_id": bank_id, "quantity": 3},
+        }, "bank-before-sort", token)
+        self.assertEqual(deposit.status_code, 200, deposit.json)
+        bank_before = self.get_bank().json["bank"]
+        first = self.client.get(self.inventory_url + "?limit=20").json
+        next_page = self.client.get(self.inventory_url, query_string={"after": first["next_cursor"]}).json
+        stacks = first["inventory"] + next_page["inventory"]
+        ids = [stack["id"] for stack in reversed(stacks)]
+        self.assertEqual(len(ids), 21)
+
+        def sort(stack_ids, key):
+            return self.post_action({
+                "action": "inventory.sort", "expected_state_version": first["state_version"],
+                "payload": {"stack_ids": stack_ids},
+            }, key, token)
+
+        before = self.get_state()
+        for index, invalid in enumerate((ids[1:], ids + [bank_id], ids[:-1] + [ids[0]])):
+            rejected = sort(invalid, f"invalid-sort-{index}")
+            self.assertEqual(rejected.status_code, 422, rejected.json)
+            self.assertEqual(self.get_state(), before)
+
+        response = sort(ids, "complete-sort")
+        self.assertEqual(response.status_code, 200, response.json)
+        after = self.client.get(self.inventory_url).json
+        self.assertEqual(after["inventory"], [
+            {**stack, "slot_index": index} for index, stack in enumerate(reversed(stacks))
+        ])
+        self.assertEqual(after["currency"], first["currency"])
+        self.assertEqual(self.get_bank().json["bank"], bank_before)
+        self.assertEqual(len(self.get_state()["logs"]), len(before["logs"]) + 1)
+
+    def test_inventory_sort_unchanged_and_stale_orders_do_not_write(self):
+        token = self.get_state()["csrf_token"]
+        first = self.seed_inventory("trail-ration", 1, "ration")["stack_id"]
+        second = self.seed_inventory("old-coin", 3, "coin")["stack_id"]
+        body = {
+            "action": "inventory.sort", "expected_state_version": 1,
+            "payload": {"stack_ids": [first, second]},
+        }
+        before = self.get_state()
+        unchanged = self.post_action(body, "unchanged", token)
+        self.assertEqual(unchanged.status_code, 409, unchanged.json)
+        self.assertEqual(unchanged.json["error"]["code"], "ACTION_NOT_ALLOWED")
+        self.assertEqual(self.get_state(), before)
+
+        dropped = self.post_action({
+            "action": "inventory.drop", "expected_state_version": 1,
+            "payload": {"stack_id": second, "quantity": 1},
+        }, "change-quantity", token)
+        self.assertEqual(dropped.status_code, 200, dropped.json)
+        current = self.get_state()
+        body["payload"]["stack_ids"] = [second, first]
+        stale = self.post_action(body, "stale-sort", token)
+        self.assertEqual(stale.status_code, 409, stale.json)
+        self.assertEqual(stale.json["error"]["code"], "STATE_VERSION_CONFLICT")
+        self.assertEqual(self.get_state(), current)
+
     def test_inventory_drop_supports_partial_and_full_stack_removal_idempotently(self):
         initial = self.get_state()
         with sqlite3.connect(self.path) as connection:
