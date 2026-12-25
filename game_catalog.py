@@ -50,9 +50,7 @@ TRAVEL_RULES = {
     "advance_time": True,
 }
 
-# Exploration content is intentionally temporary until the product rules are
-# confirmed. Rewards are experience-only in phase 1 because item and currency
-# assets are introduced in phase 2.
+# Exploration content is intentionally temporary until the product rules are confirmed.
 MAX_INJURIES = 3
 EXPLORATION_RULES = {
     location_id: {
@@ -92,3 +90,7 @@ EXPLORATION_RULES = {
 }
 
 EXPLORATION_ALLOWED_LOCATION_IDS = set(EXPLORATION_RULES)
+
+# (location_id, result_id) -> {"item_id": ..., "quantity": ...}.
+# No live drops until the item sources and quantities have been confirmed.
+EXPLORATION_ITEM_REWARDS: dict[tuple[str, str], dict] = {}

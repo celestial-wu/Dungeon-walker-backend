@@ -15,9 +15,20 @@ from unittest.mock import patch
 import game_service
 import main
 from currency_service import apply_currency_delta
-from game_catalog import ITEM_CATALOG
+from game_catalog import EXPLORATION_ITEM_REWARDS, ITEM_CATALOG
 from game_state import serialize_item_catalog
 from inventory_service import grant_inventory_item
+
+
+CLUE_REWARDS = {("camp", "useful_clue"): {"item_id": "field-notes", "quantity": 2}}
+
+
+def explore_camp(version=1, **fields):
+    return {
+        "action": "exploration.start",
+        "expected_state_version": version,
+        "payload": {"location_id": "camp", **fields},
+    }
 
 
 def valid_payload():
@@ -44,6 +55,14 @@ def valid_payload():
 
 
 class ItemCatalogTest(unittest.TestCase):
+    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
+    def test_exploration_item_requires_both_location_and_result(self):
+        with patch.object(game_service, "grant_inventory_item") as grant:
+            for location, result in (("river", "useful_clue"), ("camp", "quiet_search")):
+                reward = game_service._grant_exploration_item(None, "character", location, result, "event")
+                self.assertIsNone(reward)
+            grant.assert_not_called()
+
     def test_item_catalog_exposes_only_display_fields(self):
         definition = {"name": "样品", "type": "材料", "price": 123, "effect": "private"}
         with patch.dict(ITEM_CATALOG, {"sample": definition}, clear=True):
@@ -682,6 +701,134 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(locked.status_code, 409)
         self.assertEqual(locked.json["error"]["code"], "ACTION_NOT_ALLOWED")
         self.assertEqual(self.get_state()["state"]["version"], 1)
+
+    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
+    def test_exploration_item_replay_and_second_grant_share_one_stack(self):
+        token = self.get_state()["csrf_token"]
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        first = self.post_action(explore_camp(), "first", token)
+        self.assertEqual(first.status_code, 200, first.json)
+        reward = first.json["result"]["item_reward"]
+        self.assertEqual(reward, {
+            "stack_id": reward["stack_id"], "item_id": "field-notes", "name": "残页线索",
+            "quantity_granted": 2, "quantity_after": 2,
+        })
+        log = first.json["logs"][0]
+        self.assertEqual(log["detail"]["item_reward"], reward)
+        self.assertIn("获得残页线索 × 2", log["message"])
+        self.assertEqual(first.json["state_version"], 2)
+
+        second = self.post_action(explore_camp(2), "second", token)
+        self.assertEqual(second.json["result"]["item_reward"], {**reward, "quantity_after": 4})
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: self.fail("replay must not roll again")
+        self.assertEqual(self.post_action(explore_camp(), "first", token).json, first.json)
+        conflict = self.post_action(explore_camp(3), "first", token)
+        self.assertEqual(conflict.json["error"]["code"], "IDEMPOTENCY_KEY_REUSED")
+        current = self.get_state()
+        self.assertEqual(current["state"]["version"], 3)
+        self.assertEqual(current["state"]["character"]["experience_points"], 30)
+        self.assertEqual(len(current["logs"]), 2)
+        self.assertEqual(len(current["state"]["inventory"]), 1)
+        stack = self.client.get(self.inventory_url).json["inventory"][0]
+        self.assertEqual((stack["id"], stack["quantity"]), (reward["stack_id"], 4))
+        with closing(main.connect_db()) as connection:
+            events = connection.execute("SELECT action_event_id FROM inventory_grant_events").fetchall()
+        self.assertCountEqual([row[0] for row in events], [entry["event_id"] for entry in current["logs"]])
+
+    @patch.dict(EXPLORATION_ITEM_REWARDS, {}, clear=True)
+    def test_exploration_item_unconfigured_keeps_original_settlement(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        result = self.post_action(explore_camp(), "no-drop", self.get_state()["csrf_token"]).json["result"]
+        self.assertNotIn("item_reward", result)
+        self.assertEqual(result["experience_awarded"], 15)
+        self.assertEqual(self.get_state()["state"]["inventory"], [])
+
+    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
+    def test_exploration_item_rejects_client_rewards_and_wrong_owner(self):
+        start = self.get_state()
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: self.fail("invalid requests must not roll")
+        for field, value in (("item_reward", {"item_id": "old-coin", "quantity": 1}),
+                             ("item_id", "old-coin"), ("quantity", 1), ("result_id", "useful_clue")):
+            response = self.post_action(explore_camp(**{field: value}), field, start["csrf_token"])
+            self.assertEqual(response.status_code, 422)
+        other = main.app.test_client()
+        other.post("/api/v1/auth/register", json={"username": "outsider", "password": "test-pass"})
+        other_id = other.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        token = other.get(f"/api/v1/game/{other_id}/state").json["csrf_token"]
+        denied = other.post(
+            f"/api/v1/game/{self.character_id}/actions", json=explore_camp(),
+            headers={"Idempotency-Key": "wrong-owner", "X-CSRF-Token": token},
+        )
+        self.assertEqual(denied.status_code, 404)
+        self.assertEqual(self.get_state(), start)
+
+    def test_exploration_item_invalid_rules_cannot_partially_settle(self):
+        start = self.get_state()
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        invalid = [{"item_id": "missing", "quantity": 1}, {}, {"item_id": "field-notes", "quantity": 1, "price": 1}]
+        invalid.extend({"item_id": "field-notes", "quantity": q} for q in (0, -1, True, 1.5, "2", 2**63))
+        for reward in invalid:
+            with self.subTest(reward=reward), patch.dict(EXPLORATION_ITEM_REWARDS, {("camp", "useful_clue"): reward}):
+                with self.assertLogs("game_service", level="ERROR"):
+                    response = self.post_action(explore_camp(), "invalid", start["csrf_token"])
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json["error"]["code"], "INTERNAL_ERROR")
+        self.assertEqual(self.get_state(), start)
+
+    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
+    def test_exploration_item_log_failure_rolls_back_and_allows_retry(self):
+        start = self.get_state()
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        with patch.object(game_service, "_write_action_log", side_effect=RuntimeError("log failed")):
+            with self.assertRaisesRegex(RuntimeError, "log failed"):
+                self.post_action(explore_camp(), "retry", start["csrf_token"])
+        self.assertEqual(self.get_state(), start)
+        with closing(main.connect_db()) as connection:
+            for table in ("inventory_grant_events", "inventory_stacks", "game_logs", "game_action_requests"):
+                self.assertEqual(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+        retry = self.post_action(explore_camp(), "retry", start["csrf_token"])
+        self.assertEqual(retry.json["result"]["item_reward"]["quantity_after"], 2)
+
+    def test_exploration_item_exact_large_quantities_and_stack_overflow(self):
+        maximum = 2**63 - 1
+        rewards = {("camp", "useful_clue"): {"item_id": "field-notes", "quantity": maximum}}
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        token = self.get_state()["csrf_token"]
+        with patch.dict(EXPLORATION_ITEM_REWARDS, rewards):
+            first = self.post_action(explore_camp(), "first", token).json["result"]["item_reward"]
+            self.assertEqual(first["quantity_granted_text"], str(maximum))
+            self.assertEqual(first["quantity_after_text"], str(maximum))
+            before = self.get_state()
+            overflow = self.post_action(explore_camp(2), "overflow", token)
+        self.assertEqual(overflow.status_code, 422)
+        self.assertEqual(self.get_state(), before)
+
+    @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
+    def test_exploration_item_concurrent_actions_at_same_version_grant_once(self):
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.9
+        initial = self.get_state()
+        barrier = threading.Barrier(2)
+        with closing(main.connect_db()) as connection:
+            owner = connection.execute("SELECT owner_id FROM characters WHERE id = ?", (self.character_id,)).fetchone()[0]
+
+        def settle(key):
+            with closing(main.connect_db()) as connection:
+                barrier.wait(timeout=5)
+                try:
+                    game_service.execute_action(
+                        connection, self.character_id, owner, explore_camp(initial["state"]["version"]), key,
+                        random_source=lambda: 0.9,
+                    )
+                except game_service.GameActionError as error:
+                    return error.code
+                return "ok"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(settle, ("a", "b")), ["ok", "STATE_VERSION_CONFLICT"])
+        current = self.get_state()
+        self.assertEqual(current["state"]["inventory"][0]["quantity"], 2)
+        self.assertEqual(current["state"]["character"]["experience_points"], 15)
+        self.assertEqual(len(current["logs"]), 1)
 
     def test_exploration_settles_server_result_hp_injuries_experience_and_log(self):
         main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0.6
