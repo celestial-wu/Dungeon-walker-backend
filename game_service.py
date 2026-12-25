@@ -241,12 +241,14 @@ def _execute_inventory_drop(connection: sqlite3.Connection, state: sqlite3.Row, 
         """,
         (utc_now(), state["character_id"]),
     )
+    item_name = ITEM_CATALOG.get(stack["item_id"], {}).get("name", stack["item_id"])
     return {
         "stack_id": stack_id,
         "item_id": stack["item_id"],
         "quantity_dropped": quantity,
         "quantity_remaining": remaining,
         "stack_removed": remaining == 0,
+        "message": f"你丢弃了{item_name} × {quantity}。",
     }
 
 
@@ -742,13 +744,12 @@ def _write_action_log(
         "tactic.set": "战术倾向已调整。",
         "rest.start": "你完成了休息，状态已经恢复。",
         "inventory.sort": "你整理了背包中的物品顺序。",
-        "inventory.drop": "你丢弃了背包中的物品。",
         "bank.deposit": "你把物品存入了银行。",
         "bank.withdraw": "你从银行取出了物品。",
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
-    elif action == "exploration.start":
+    elif action in ("exploration.start", "inventory.drop"):
         messages[action] = result["message"]
     connection.execute(
         """

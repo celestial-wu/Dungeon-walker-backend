@@ -662,10 +662,12 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(first.json["result"]["quantity_dropped"], 1)
         self.assertEqual(first.json["result"]["quantity_remaining"], 2)
         self.assertFalse(first.json["result"]["stack_removed"])
+        self.assertEqual(first.json["result"]["message"], "你丢弃了旅途口粮 × 1。")
 
         current = self.get_state()
         self.assertEqual(current["state"]["inventory"][0]["quantity"], 2)
         self.assertEqual(len(current["logs"]), 1)
+        self.assertEqual(current["logs"][0]["message"], first.json["result"]["message"])
 
         removed = self.post_action(
             {
@@ -680,6 +682,61 @@ class GameActionTest(unittest.TestCase):
         self.assertTrue(removed.json["result"]["stack_removed"])
         self.assertEqual(removed.json["state_version"], 3)
         self.assertEqual(self.get_state()["state"]["inventory"], [])
+
+    def test_inventory_drop_stale_confirmation_does_not_remove_more_items(self):
+        token = self.get_state()["csrf_token"]
+        self.seed_inventory("field-notes", 5)
+        page = self.client.get(self.inventory_url).json
+        body = {
+            "action": "inventory.drop",
+            "expected_state_version": page["state_version"],
+            "payload": {"stack_id": page["inventory"][0]["id"], "quantity": 2},
+        }
+        first = self.post_action(body, "drop-current", token)
+        self.assertEqual(first.status_code, 200, first.json)
+        stale = self.post_action(body, "drop-stale", token)
+        self.assertEqual(stale.status_code, 409, stale.json)
+        self.assertEqual(stale.json["error"]["code"], "STATE_VERSION_CONFLICT")
+        refreshed = self.client.get(self.inventory_url).json
+        self.assertEqual(refreshed["state_version"], first.json["state_version"])
+        self.assertEqual(refreshed["inventory"][0]["quantity"], 3)
+        self.assertEqual(len(self.get_state()["logs"]), 1)
+
+    def test_inventory_drop_large_unknown_item_logs_exact_quantity_without_payment(self):
+        token = self.get_state()["csrf_token"]
+        amount = 2**63 - 1
+        self.seed_inventory("unknown-item", amount)
+        page = self.client.get(self.inventory_url).json
+        stack = page["inventory"][0]
+        response = self.post_action({
+            "action": "inventory.drop",
+            "expected_state_version": page["state_version"],
+            "payload": {"stack_id": stack["id"], "quantity": int(stack["quantity_text"])},
+        }, "drop-large", token)
+        self.assertEqual(response.status_code, 200, response.json)
+        refreshed = self.get_state()
+        self.assertEqual(refreshed["state"]["inventory"], [])
+        self.assertEqual(refreshed["state"]["currency"], page["currency"])
+        self.assertEqual(refreshed["logs"][0]["message"], f"你丢弃了unknown-item × {amount}。")
+
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    def test_inventory_drop_cannot_remove_a_stack_moved_to_bank(self):
+        token = self.get_state()["csrf_token"]
+        stack = self.seed_inventory(quantity=2)
+        payload = {"stack_id": stack["stack_id"], "quantity": 2}
+        deposit = self.post_action({
+            "action": "bank.deposit", "expected_state_version": 1, "payload": payload,
+        }, "move-first", token)
+        self.assertEqual(deposit.status_code, 200, deposit.json)
+        before = self.get_bank().json
+        self.assertEqual(before["bank"][0]["id"], stack["stack_id"])
+        response = self.post_action({
+            "action": "inventory.drop", "expected_state_version": before["state_version"], "payload": payload,
+        }, "drop-from-bank", token)
+        self.assertEqual(response.status_code, 404, response.json)
+        self.assertEqual(response.json["error"]["code"], "CONTENT_NOT_FOUND")
+        self.assertEqual(self.get_bank().json, before)
+        self.assertEqual(len(self.get_state()["logs"]), 1)
 
     def test_inventory_drop_rejects_invalid_quantity_or_missing_stack_without_writes(self):
         initial = self.get_state()
