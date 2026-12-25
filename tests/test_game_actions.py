@@ -175,6 +175,56 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(len(self.get_state()["logs"]), 2)
 
     @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    def test_bank_whole_stack_round_trip_preserves_display_and_exact_quantity(self):
+        amount = 2**63 - 1
+        self.seed_inventory("field-notes", amount)
+        token = self.get_state()["csrf_token"]
+        item = self.client.get(self.inventory_url).json["inventory"][0]
+        for version, action, target in ((1, "bank.deposit", "bank"), (2, "bank.withdraw", "inventory")):
+            with self.subTest(action=action):
+                response = self.post_action({
+                    "action": action,
+                    "expected_state_version": version,
+                    "payload": {"stack_id": item["id"], "quantity": int(item["quantity_text"])},
+                }, action, token)
+                self.assertEqual(response.status_code, 200, response.json)
+                bank = self.get_bank().json
+                bag = self.client.get(self.inventory_url).json
+                self.assertEqual(bank["state_version"], version + 1)
+                self.assertEqual(bag["state_version"], version + 1)
+                self.assertEqual(bank["total_stacks"] + bag["total_stacks"], 1)
+                item = (bank if target == "bank" else bag)[target][0]
+                self.assertEqual(item["container_id"], target)
+                self.assertEqual(item["display"], serialize_item_catalog()["items"]["field-notes"])
+                self.assertEqual(item["quantity_text"], str(amount))
+                self.assertEqual(item["quantity"], amount)
+
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    def test_bank_transfer_invalidates_old_inventory_page_and_action(self):
+        token = self.get_state()["csrf_token"]
+        self.seed_inventory("old-coin", 3, "coins")
+        self.seed_inventory("trail-ration", 1, "rations")
+        first = self.client.get(self.inventory_url + "?limit=1").json
+        action = {
+            "action": "bank.deposit",
+            "expected_state_version": first["state_version"],
+            "payload": {"stack_id": first["inventory"][0]["id"], "quantity": 2},
+        }
+        result = self.post_action(action, "first-tab", token)
+        self.assertEqual(result.status_code, 200, result.json)
+        stale_page = self.client.get(self.inventory_url, query_string={"after": first["next_cursor"]})
+        stale_action = self.post_action(action, "second-tab", token)
+        for response in (stale_page, stale_action):
+            self.assertEqual(response.status_code, 409, response.json)
+            self.assertEqual(response.json["error"]["code"], "STATE_VERSION_CONFLICT")
+        bank = self.get_bank().json
+        bag = self.client.get(self.inventory_url).json
+        self.assertEqual(bank["state_version"], bag["state_version"])
+        self.assertEqual(bank["bank"][0]["quantity"], 2)
+        self.assertEqual(bag["inventory"][0]["quantity"], 1)
+        self.assertEqual(len(self.get_state()["logs"]), 1)
+
+    @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
     def test_bank_capacity_and_invalid_requests_leave_assets_unchanged(self):
         self.get_state()
         first = self.seed_inventory("old-coin", 1, "seed-first")
