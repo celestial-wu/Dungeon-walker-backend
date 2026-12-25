@@ -15,7 +15,7 @@ try:
     from .game_service import GameActionError, execute_action
     from .game_state import (
         ensure_game_state, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
-        serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_log,
+        serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
     from .http_utils import error_response
 except ImportError:
@@ -26,7 +26,7 @@ except ImportError:
     from game_service import GameActionError, execute_action
     from game_state import (
         ensure_game_state, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
-        serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_log,
+        serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
     from http_utils import error_response
 
@@ -74,6 +74,17 @@ def get_game_state(character_id: str):
         "logs": serialized_logs,
         "next_log_cursor": next_cursor,
     })
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/item-catalog")
+@login_required
+def get_item_catalog(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "物品目录不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        if load_owned_character(connection, character_id, session["user_id"]) is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+    return jsonify(serialize_item_catalog())
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/inventory")

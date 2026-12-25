@@ -46,6 +46,7 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - GET /api/v1/characters/<id>：读取已创建角色。
 - `DELETE /api/v1/characters/<id>` 仅允许已登录用户永久删除自己的角色。成功返回 204 并释放栏位，未登录返回 401，角色不存在或不属于当前用户时返回 404。
 - `GET /api/v1/game/<character_id>/state` 默认返回冒险状态、完整背包和日志。传入 `include_inventory=0` 可跳过背包查询并省略 `state.inventory`，保留铜币余额等其他字段。
+- `GET /api/v1/game/<character_id>/item-catalog` 供角色主人只读查询物品展示目录。返回目录版本 `catalog_version` 和按物品 ID 索引的 `items`，即使背包为空也可查看。
 - `GET /api/v1/game/<character_id>/inventory` 只读查询自己的背包和随身铜币。每页默认 50 组，`limit` 可设为 1 到 100。将上一页的 `next_cursor` 作为 `after` 传入即可继续读取。
 - `GET /api/v1/game/<character_id>/currency-ledger` 读取角色自己的货币流水，使用 `limit`（默认 50，最大 100）和 `before` 游标向更早记录翻页。流水使用数据库事务序号稳定排序。
 - `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
@@ -62,7 +63,9 @@ SQLite 连接启用外键约束，并设置 5 秒写锁等待时间。首次读�
 
 ## 验证背包查询
 
-登录后进入角色的冒险页面，点击“背包”。面板显示随身铜币、已加载组数和总组数，按服务器保存的顺序每次加载 20 组。新角色可能显示空背包。尚未配置正式物品名称，面板使用物品 ID 和数量。
+登录后进入角色的冒险页面，点击“背包”。面板显示随身铜币、已加载组数和总组数，按服务器保存的顺序每次加载 20 组。已收录的物品显示名称、类别和数量，其他物品仍显示原 ID 和数量。新角色可能显示空背包。
+
+登录后可将冒险页地址中的 `/game/<角色ID>` 改为 `/api/v1/game/<角色ID>/item-catalog`。预览版 `preview-1` 收录 5 种物品，其中 `items["trail-ration"]` 的名称为“旅途口粮”，类别为“消耗品”。目录仅用于展示，查询不会发放物品、创建钱包或改变角色状态。可运行 `.\venv\Scripts\python.exe -m unittest tests.test_game_actions -k item_catalog -v` 验证。
 
 接口返回 `inventory`、`total_stacks`、`currency`、`state_version`、`has_more` 和 `next_cursor`。仅查询背包不会初始化冒险状态或钱包。若翻页时收到 409 `STATE_VERSION_CONFLICT`，应丢弃旧游标并从第一页重新读取。面板会自动处理这一情况。
 

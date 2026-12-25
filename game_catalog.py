@@ -3,6 +3,17 @@
 from __future__ import annotations
 
 
+# Preview labels only. These definitions do not authorize grants, sales or use.
+ITEM_CATALOG_VERSION = "preview-1"
+ITEM_CATALOG = {
+    "old-coin": {"name": "旧铜币", "type": "材料"},
+    "healing-potion": {"name": "治疗药水", "type": "消耗品"},
+    "trail-ration": {"name": "旅途口粮", "type": "消耗品"},
+    "silver-scrap": {"name": "银质碎片", "type": "材料"},
+    "field-notes": {"name": "残页线索", "type": "任务物品"},
+}
+
+
 # These values follow the current browser demo until product rules are confirmed.
 REST_RULES = {
     "short": {

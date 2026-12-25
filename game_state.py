@@ -7,10 +7,10 @@ import sqlite3
 
 try:
     from .db import utc_now
-    from .game_catalog import TRAVEL_LOCATIONS
+    from .game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS
 except ImportError:
     from db import utc_now
-    from game_catalog import TRAVEL_LOCATIONS
+    from game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS
 
 
 LOCATION_NAMES = {location_id: data["name"] for location_id, data in TRAVEL_LOCATIONS.items()}
@@ -108,6 +108,18 @@ def serialize_currency(copper_total: int) -> dict:
     return currency
 
 
+def _item_display(definition: dict) -> dict:
+    """Expose only display fields, even when rules are added to the catalog."""
+    return {"name": definition["name"], "type": definition["type"]}
+
+
+def serialize_item_catalog() -> dict:
+    return {
+        "catalog_version": ITEM_CATALOG_VERSION,
+        "items": {item_id: _item_display(item) for item_id, item in ITEM_CATALOG.items()},
+    }
+
+
 def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
     item = {
         "id": stack["id"],
@@ -117,6 +129,9 @@ def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
         "slot_index": stack["slot_index"],
         "metadata": json.loads(stack["metadata_json"]),
     }
+    definition = ITEM_CATALOG.get(stack["item_id"])
+    if definition is not None:
+        item["display"] = _item_display(definition)
     if stack["quantity"] > MAX_JS_SAFE_INTEGER:
         item["quantity_text"] = str(stack["quantity"])
     return item

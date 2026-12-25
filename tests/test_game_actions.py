@@ -15,6 +15,8 @@ from unittest.mock import patch
 import game_service
 import main
 from currency_service import apply_currency_delta
+from game_catalog import ITEM_CATALOG
+from game_state import serialize_item_catalog
 from inventory_service import grant_inventory_item
 
 
@@ -39,6 +41,14 @@ def valid_payload():
             "class_feature_selections": {"fighting_style": "defense"},
         },
     }
+
+
+class ItemCatalogTest(unittest.TestCase):
+    def test_item_catalog_exposes_only_display_fields(self):
+        definition = {"name": "样品", "type": "材料", "price": 123, "effect": "private"}
+        with patch.dict(ITEM_CATALOG, {"sample": definition}, clear=True):
+            catalog = serialize_item_catalog()
+        self.assertEqual(catalog["items"], {"sample": {"name": "样品", "type": "材料"}})
 
 
 class GameActionTest(unittest.TestCase):
@@ -187,6 +197,52 @@ class GameActionTest(unittest.TestCase):
         with sqlite3.connect(self.path) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_action_requests").fetchone()[0], 1)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_logs").fetchone()[0], 1)
+
+    def test_item_catalog_is_read_only_before_first_state(self):
+        url = f"/api/v1/game/{self.character_id}/item-catalog"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["catalog_version"], "preview-1")
+        self.assertEqual(response.json["items"], {
+            "old-coin": {"name": "旧铜币", "type": "材料"},
+            "healing-potion": {"name": "治疗药水", "type": "消耗品"},
+            "trail-ration": {"name": "旅途口粮", "type": "消耗品"},
+            "silver-scrap": {"name": "银质碎片", "type": "材料"},
+            "field-notes": {"name": "残页线索", "type": "任务物品"},
+        })
+        self.assertEqual(self.client.get(url).json, response.json)
+        self.assertEqual(self.client.get(url + "?price=1").status_code, 422)
+        with closing(main.connect_db()) as connection:
+            for table in ("game_states", "character_wallets", "inventory_stacks", "game_logs", "game_action_requests"):
+                self.assertEqual(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_item_catalog_requires_login_and_character_ownership(self):
+        url = f"/api/v1/game/{self.character_id}/item-catalog"
+        other = main.app.test_client()
+        self.assertEqual(other.get(url).status_code, 401)
+        other.post("/api/v1/auth/register", json={"username": "other_reader", "password": "test-pass"})
+        forbidden = other.get(url)
+        self.assertEqual(forbidden.status_code, 404)
+        self.assertEqual(forbidden.json["error"]["code"], "CHARACTER_NOT_FOUND")
+        self.assertEqual(self.client.get("/api/v1/game/missing/item-catalog").status_code, 404)
+
+    def test_inventory_and_state_use_item_catalog_and_preserve_unknown_ids(self):
+        metadata = {"name": "自定义名称", "type": "自定义类别"}
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            grant_inventory_item(connection, self.character_id, "trail-ration", 3, "ration", metadata)
+            grant_inventory_item(connection, self.character_id, "legacy-item", 2, "legacy", metadata)
+            connection.commit()
+
+        full = self.get_state()["state"]["inventory"]
+        first = self.client.get(self.inventory_url + "?limit=1").json
+        second = self.client.get(self.inventory_url, query_string={"after": first["next_cursor"]}).json
+        self.assertEqual(first["inventory"] + second["inventory"], full)
+        self.assertEqual(full[0]["display"], {"name": "旅途口粮", "type": "消耗品"})
+        self.assertEqual(full[0]["metadata"], metadata)
+        self.assertEqual(full[0]["quantity"], 3)
+        self.assertEqual(full[1]["item_id"], "legacy-item")
+        self.assertNotIn("display", full[1])
 
     def test_inventory_read_before_first_state_has_no_side_effects(self):
         response = self.client.get(self.inventory_url)

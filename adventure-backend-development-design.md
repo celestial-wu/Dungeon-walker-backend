@@ -258,6 +258,14 @@
 }
 ```
 
+#### 物品展示目录
+
+`GET /api/v1/game/<character_id>/item-catalog`
+
+- 仅角色主人可读，不接受查询参数。返回 `catalog_version` 和按物品 ID 索引的 `items`，每项只公开 `name` 与 `type`。读取目录不会初始化冒险状态或钱包。
+- `/state` 和 `/inventory` 对已收录物品返回堆叠的 `display.name` 和 `display.type`。未收录时省略 `display`，界面显示原 `item_id`。堆叠的 `metadata` 不参与名称和类别判断。
+- `game_catalog.py` 的 `preview-1` 仅提供 5 种物品的展示文案。正式物品定义、获取方式、价格和效果仍待确认。
+
 #### 背包分页
 
 `GET /api/v1/game/<character_id>/inventory?limit=20`
@@ -534,6 +542,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - [x] 增加只读数据库审计命令，检查 SQLite 完整性、外键引用、JSON 可解析性和货币一致性。
 - [x] 可信物品发放事务服务支持堆叠合并、metadata 区分和业务事件幂等；正式物品目录及公开奖励动作待定。
 - [x] `inventory.drop` 支持服务端校验的部分丢弃和整堆删除，写入状态版本与日志并支持幂等重放。
+- [x] 只读物品展示目录提供版本、名称和类别，背包显示服务端文案并兼容未收录的物品 ID。
 - [ ] 物品来源、初始资产、银行访问地点和正式物品目录待确认，暂不从旧浏览器演示数据导入。
 
 验收：
