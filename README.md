@@ -45,7 +45,8 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - POST /api/v1/characters：校验并创建角色。请求使用 application/json；前端会发送 Idempotency-Key，以便安全重试。
 - GET /api/v1/characters/<id>：读取已创建角色。
 - `DELETE /api/v1/characters/<id>` 仅允许已登录用户永久删除自己的角色。成功返回 204 并释放栏位，未登录返回 401，角色不存在或不属于当前用户时返回 404。
-- `GET /api/v1/game/<character_id>/state` 返回冒险状态、背包和日志，状态内的 `currency.copper_total` 是服务端保存的铜币整数余额。
+- `GET /api/v1/game/<character_id>/state` 默认返回冒险状态、完整背包和日志。传入 `include_inventory=0` 可跳过背包查询并省略 `state.inventory`，保留铜币余额等其他字段。
+- `GET /api/v1/game/<character_id>/inventory` 只读查询自己的背包和随身铜币。每页默认 50 组，`limit` 可设为 1 到 100。将上一页的 `next_cursor` 作为 `after` 传入即可继续读取。
 - `GET /api/v1/game/<character_id>/currency-ledger` 读取角色自己的货币流水，使用 `limit`（默认 50，最大 100）和 `before` 游标向更早记录翻页。流水使用数据库事务序号稳定排序。
 - `POST /api/v1/game/<character_id>/actions` 接受带 CSRF token 和 `Idempotency-Key` 的冒险动作。
 
@@ -58,6 +59,14 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 可使用 `.\venv\Scripts\python.exe database_audit.py` 以只读方式检查 SQLite 完整性、外键、已保存 JSON 和货币账本。命令要求目标数据库已存在，发现数据问题时退出码为 1，无法读取数据库时退出码为 2。
 
 SQLite 连接启用外键约束，并设置 5 秒写锁等待时间。首次读取冒险状态会在写事务中幂等创建状态和钱包。
+
+## 验证背包查询
+
+登录后进入角色的冒险页面，点击“背包”。面板显示随身铜币、已加载组数和总组数，按服务器保存的顺序每次加载 20 组。新角色可能显示空背包。尚未配置正式物品名称，面板使用物品 ID 和数量。
+
+接口返回 `inventory`、`total_stacks`、`currency`、`state_version`、`has_more` 和 `next_cursor`。仅查询背包不会初始化冒险状态或钱包。若翻页时收到 409 `STATE_VERSION_CONFLICT`，应丢弃旧游标并从第一页重新读取。面板会自动处理这一情况。
+
+在后端目录运行 `.\venv\Scripts\python.exe -m unittest tests.test_game_actions -k inventory -v` 可验证跨账号隔离、翻页、排序和丢弃等行为。
 
 ## 创建角色请求
 

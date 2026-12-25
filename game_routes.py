@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import closing
 
 from flask import Blueprint, current_app, jsonify, request, session
@@ -12,7 +13,10 @@ try:
     from .currency_service import ensure_wallet
     from .db import connect_db
     from .game_service import GameActionError, execute_action
-    from .game_state import ensure_game_state, load_owned_character, serialize_game_state, serialize_log
+    from .game_state import (
+        ensure_game_state, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
+        serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_log,
+    )
     from .http_utils import error_response
 except ImportError:
     from auth import login_required
@@ -20,7 +24,10 @@ except ImportError:
     from currency_service import ensure_wallet
     from db import connect_db
     from game_service import GameActionError, execute_action
-    from game_state import ensure_game_state, load_owned_character, serialize_game_state, serialize_log
+    from game_state import (
+        ensure_game_state, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
+        serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_log,
+    )
     from http_utils import error_response
 
 
@@ -30,6 +37,9 @@ game_api_bp = Blueprint("game_api", __name__)
 @game_api_bp.get("/api/v1/game/<character_id>/state")
 @login_required
 def get_game_state(character_id: str):
+    include_inventory = request.args.get("include_inventory", "1")
+    if include_inventory not in ("0", "1") or len(request.args.getlist("include_inventory")) > 1:
+        return error_response("VALIDATION_FAILED", "include_inventory 必须是 0 或 1", 422)
     try:
         log_after = int(request.args.get("log_after", "0"))
         log_limit = int(request.args.get("log_limit", "100"))
@@ -45,15 +55,7 @@ def get_game_state(character_id: str):
             return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
         state = ensure_game_state(connection, character)
         currency_copper = ensure_wallet(connection, character_id)
-        inventory = connection.execute(
-            """
-            SELECT id, container_id, item_id, quantity, slot_index, metadata_json
-            FROM inventory_stacks
-            WHERE character_id = ? AND container_id = 'inventory'
-            ORDER BY slot_index, id
-            """,
-            (character_id,),
-        ).fetchall()
+        inventory = load_inventory_stacks(connection, character_id) if include_inventory == "1" else None
         logs = connection.execute(
             """
             SELECT * FROM game_logs
@@ -71,6 +73,55 @@ def get_game_state(character_id: str):
         "state": serialize_game_state(character, state, inventory, currency_copper),
         "logs": serialized_logs,
         "next_log_cursor": next_cursor,
+    })
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/inventory")
+@login_required
+def get_inventory(character_id: str):
+    if any(key not in ("limit", "after") or len(values) != 1 for key, values in request.args.lists()):
+        return error_response("VALIDATION_FAILED", "背包查询只接受单个 limit 和 after 参数", 422)
+    limit_text = request.args.get("limit", "50")
+    if not re.fullmatch(r"[0-9]{1,3}", limit_text) or not 1 <= int(limit_text) <= 100:
+        return error_response("VALIDATION_FAILED", "背包分页数量必须是 1 到 100 之间的整数", 422)
+    limit = int(limit_text)
+    cursor = request.args.get("after")
+
+    with closing(connect_db(current_app)) as connection:
+        # Keep ownership, version, cursor position and page contents in one read snapshot.
+        connection.execute("BEGIN")
+        summary = load_owned_inventory_summary(connection, character_id, session["user_id"])
+        if summary is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+
+        version = summary["state_version"]
+        after = None
+        if cursor is not None:
+            cursor_version, _, stack_id = cursor.partition(":")
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", cursor_version) or not stack_id.strip() or len(stack_id) > 128:
+                return error_response("VALIDATION_FAILED", "背包游标无效", 422)
+            if cursor_version != str(version):
+                return error_response("STATE_VERSION_CONFLICT", "角色状态已变化，请从第一页重新读取背包", 409)
+            anchor = connection.execute(
+                """
+                SELECT slot_index FROM inventory_stacks
+                WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+                """,
+                (stack_id, character_id),
+            ).fetchone()
+            if anchor is None:
+                return error_response("VALIDATION_FAILED", "背包游标无效", 422)
+            after = (anchor["slot_index"], stack_id)
+        rows = load_inventory_stacks(connection, character_id, after=after, limit=limit + 1)
+
+    has_more = len(rows) > limit
+    return jsonify({
+        "state_version": version,
+        "currency": serialize_currency(summary["copper_total"]),
+        "total_stacks": summary["total_stacks"],
+        "inventory": [serialize_inventory_stack(row) for row in rows[:limit]],
+        "has_more": has_more,
+        "next_cursor": f"{version}:{rows[limit - 1]['id']}" if has_more else None,
     })
 
 

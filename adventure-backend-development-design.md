@@ -258,6 +258,15 @@
 }
 ```
 
+#### 背包分页
+
+`GET /api/v1/game/<character_id>/inventory?limit=20`
+
+- 仅允许角色主人读取。角色尚未初始化时，返回初始版本 1 和已有资产，缺少钱包时按 0 铜币展示。查询不创建记录。
+- 在同一读事务内核对归属、版本和游标，按 `(slot_index, id)` 升序读取 `inventory` 容器。返回 `inventory`、`total_stacks`、`currency`、`state_version`、`has_more` 和 `next_cursor`。堆叠字段与 `/state` 一致。
+- `limit` 默认为 50，范围为 1 至 100。下一页用 `after` 传回完整的 `next_cursor`。末页游标为 `null`。无效游标、其他角色或其他容器的堆叠返回 422。角色状态版本变化后，旧游标返回 409 `STATE_VERSION_CONFLICT`，客户端应重新读取第一页。
+- `/state` 默认仍返回全部背包堆叠。冒险页同步状态时使用 `include_inventory=0` 省略 `state.inventory`，在打开背包时单独加载。两种接口均保留整数金额和数量。超过 JavaScript 安全整数上限的值另附 `currency.copper_total_text` 或堆叠的 `quantity_text`，供页面精确显示。
+
 ### 8.3 动作入口
 
 `POST /api/v1/game/<character_id>/actions`
@@ -516,6 +525,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 当前进度：
 
 - [x] 背包堆叠表与状态读取，数量必须为正数。
+- [x] 背包查询支持只读游标分页。冒险页按需加载背包和铜币，支持刷新、失败重试及状态版本变化后重新读取。
 - [x] 背包排序由服务端校验完整堆叠集合后持久化，并纳入幂等动作、状态版本和日志事务。
 - [x] 钱包与货币账本迁移，冒险状态返回铜币整数余额。
 - [x] 事务内货币变更服务支持正负整数、资金不足校验和事件幂等；尚未接入发奖或消费动作。

@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import game_service
 import main
+from currency_service import apply_currency_delta
+from inventory_service import grant_inventory_item
 
 
 def valid_payload():
@@ -51,6 +53,7 @@ class GameActionTest(unittest.TestCase):
         self.client.post("/api/v1/auth/register", json={"username": "adventurer", "password": "test-pass"})
         response = self.client.post("/api/v1/characters", json=valid_payload())
         self.character_id = response.json["character"]["id"]
+        self.inventory_url = f"/api/v1/game/{self.character_id}/inventory"
 
     def tearDown(self):
         main.app.config["DATABASE"] = self.old_database
@@ -184,6 +187,145 @@ class GameActionTest(unittest.TestCase):
         with sqlite3.connect(self.path) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_action_requests").fetchone()[0], 1)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM game_logs").fetchone()[0], 1)
+
+    def test_inventory_read_before_first_state_has_no_side_effects(self):
+        response = self.client.get(self.inventory_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json, {
+            "state_version": 1, "currency": {"copper_total": 0}, "total_stacks": 0,
+            "inventory": [], "has_more": False, "next_cursor": None,
+        })
+        with closing(main.connect_db()) as connection:
+            for table in ("game_states", "character_wallets", "game_logs", "game_action_requests"):
+                self.assertEqual(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_inventory_pages_match_full_state_with_tied_slots_and_gaps(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            apply_currency_delta(connection, self.character_id, 42, "test", "coins")
+            for index in range(4):
+                grant_inventory_item(
+                    connection, self.character_id, "herb", index + 1, f"grant-{index}", {"grade": index},
+                )
+            connection.execute("UPDATE inventory_stacks SET slot_index = 7 WHERE slot_index < 3")
+            connection.commit()
+
+        full = self.get_state()
+        expected = full["state"]["inventory"]
+        self.assertEqual([row["slot_index"] for row in expected], [3, 7, 7, 7])
+        self.assertEqual([r["id"] for r in expected[1:]], sorted(r["id"] for r in expected[1:]))
+        first = self.client.get(self.inventory_url, query_string={"limit": 2}).json
+        self.assertEqual(first["currency"], {"copper_total": 42})
+        self.assertEqual(first["total_stacks"], 4)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["inventory"], expected[:2])
+        second = self.client.get(
+            self.inventory_url, query_string={"limit": 2, "after": first["next_cursor"]},
+        ).json
+        self.assertEqual(second["total_stacks"], 4)
+        self.assertEqual(second["inventory"], expected[2:])
+        self.assertFalse(second["has_more"])
+        self.assertIsNone(second["next_cursor"])
+        self.assertEqual(self.get_state(), full)
+
+    def test_inventory_default_and_maximum_page_size(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for index in range(101):
+                grant_inventory_item(connection, self.character_id, f"item-{index}", 1, f"event-{index}")
+            connection.commit()
+        for suffix, size in (("", 50), ("?limit=100", 100)):
+            with self.subTest(size=size):
+                page = self.client.get(self.inventory_url + suffix).json
+                self.assertEqual(len(page["inventory"]), size)
+                self.assertEqual(page["total_stacks"], 101)
+                self.assertTrue(page["has_more"])
+                self.assertIsNotNone(page["next_cursor"])
+
+    def test_inventory_preserves_exact_large_quantities_for_browsers(self):
+        amount = 2**63 - 1
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            grant_inventory_item(connection, self.character_id, "ore", amount, "grant-ore")
+            apply_currency_delta(connection, self.character_id, amount, "test", "large-balance")
+            connection.commit()
+        for view in (self.client.get(self.inventory_url).json, self.get_state()["state"]):
+            self.assertEqual(view["currency"]["copper_total"], amount)
+            self.assertEqual(view["currency"]["copper_total_text"], str(amount))
+            self.assertEqual(view["inventory"][0]["quantity"], amount)
+            self.assertEqual(view["inventory"][0]["quantity_text"], str(amount))
+
+    def test_inventory_disallows_other_accounts_characters_and_containers(self):
+        anonymous = main.app.test_client()
+        self.assertEqual(anonymous.get(self.inventory_url).status_code, 401)
+        other = main.app.test_client()
+        other.post("/api/v1/auth/register", json={"username": "other_user", "password": "test-pass"})
+        other_id = other.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        forbidden = other.get(self.inventory_url)
+        self.assertEqual(forbidden.status_code, 404)
+        self.assertEqual(forbidden.json["error"]["code"], "CHARACTER_NOT_FOUND")
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            outside = grant_inventory_item(connection, other_id, "other", 2, "other-grant")
+            bank = grant_inventory_item(connection, self.character_id, "bank", 1, "bank-grant")
+            connection.execute("UPDATE inventory_stacks SET container_id = 'bank' WHERE id = ?", (bank["stack_id"],))
+            connection.commit()
+        page = self.client.get(self.inventory_url).json
+        self.assertEqual(page["total_stacks"], 0)
+        self.assertEqual(page["inventory"], [])
+        for stack in (outside, bank):
+            response = self.client.get(self.inventory_url, query_string={"after": "1:" + stack["stack_id"]})
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json["error"]["code"], "VALIDATION_FAILED")
+
+    def test_inventory_rejects_invalid_query_parameters(self):
+        for query in (
+            "limit=0", "limit=-1", "limit=101", "limit=2.0", "limit=1&limit=2",
+            "after=", "after=missing", "after=1:missing", "after=1:" + "x" * 129,
+            "after=1:a&after=1:b", "container_id=bank",
+        ):
+            with self.subTest(query=query):
+                response = self.client.get(f"{self.inventory_url}?{query}")
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(response.json["error"]["code"], "VALIDATION_FAILED")
+
+    def test_inventory_cursor_expires_on_sort_and_drop(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            left = grant_inventory_item(connection, self.character_id, "a", 1, "event-a")["stack_id"]
+            right = grant_inventory_item(connection, self.character_id, "b", 1, "event-b")["stack_id"]
+            connection.commit()
+        token = self.get_state()["csrf_token"]
+        for action, payload in (
+            ("inventory.sort", {"stack_ids": [right, left]}),
+            ("inventory.drop", {"stack_id": right, "quantity": 1}),
+        ):
+            first = self.client.get(self.inventory_url + "?limit=1").json
+            result = self.post_action(
+                {"action": action, "expected_state_version": first["state_version"], "payload": payload},
+                action, token,
+            )
+            self.assertEqual(result.status_code, 200, result.json)
+            stale = self.client.get(self.inventory_url, query_string={"after": first["next_cursor"]})
+            self.assertEqual(stale.status_code, 409)
+            self.assertEqual(stale.json["error"]["code"], "STATE_VERSION_CONFLICT")
+            fresh = self.client.get(self.inventory_url).json
+            self.assertEqual(fresh["state_version"], result.json["state_version"])
+            self.assertEqual(fresh["inventory"], self.get_state()["state"]["inventory"])
+
+    def test_state_can_skip_inventory_without_changing_other_fields(self):
+        url = f"/api/v1/game/{self.character_id}/state"
+        for invalid in ("include_inventory=false", "include_inventory=1&include_inventory=0"):
+            self.assertEqual(self.client.get(f"{url}?{invalid}").status_code, 422)
+        with closing(main.connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            grant_inventory_item(connection, self.character_id, "herb", 3, "grant")
+            connection.commit()
+        full = self.get_state()
+        self.assertEqual(self.client.get(url + "?include_inventory=1").json, full)
+        self.assertEqual(len(full["state"].pop("inventory")), 1)
+        with patch("game_routes.load_inventory_stacks", side_effect=AssertionError("unnecessary query")):
+            self.assertEqual(self.client.get(url + "?include_inventory=0").json, full)
 
     def test_inventory_sort_persists_order_and_is_idempotent(self):
         initial = self.get_state()

@@ -14,6 +14,7 @@ except ImportError:
 
 
 LOCATION_NAMES = {location_id: data["name"] for location_id, data in TRAVEL_LOCATIONS.items()}
+MAX_JS_SAFE_INTEGER = 2**53 - 1
 
 
 def load_owned_character(connection: sqlite3.Connection, character_id: str, owner_id: str):
@@ -54,10 +55,77 @@ def serialize_log(row: sqlite3.Row) -> dict:
     }
 
 
+def load_owned_inventory_summary(
+    connection: sqlite3.Connection, character_id: str, owner_id: str,
+) -> sqlite3.Row | None:
+    """Mirror the initial state and wallet defaults without creating either row."""
+    return connection.execute(
+        """
+        SELECT COALESCE(s.state_version, 1) AS state_version,
+               COALESCE(w.copper_total, 0) AS copper_total,
+               (SELECT COUNT(*) FROM inventory_stacks
+                WHERE character_id = c.id AND container_id = 'inventory') AS total_stacks
+        FROM characters AS c
+        LEFT JOIN game_states AS s ON s.character_id = c.id
+        LEFT JOIN character_wallets AS w ON w.character_id = c.id
+        WHERE c.id = ? AND c.owner_id = ?
+        """,
+        (character_id, owner_id),
+    ).fetchone()
+
+
+def load_inventory_stacks(
+    connection: sqlite3.Connection,
+    character_id: str,
+    *,
+    after: tuple[int, str] | None = None,
+    limit: int = -1,
+) -> list[sqlite3.Row]:
+    """Use the same ordering for the full state and individual inventory pages."""
+    params: list[object] = [character_id]
+    cursor_clause = ""
+    if after is not None:
+        cursor_clause = "AND (slot_index, id) > (?, ?)"
+        params.extend(after)
+    params.append(limit)
+    return connection.execute(
+        f"""
+        SELECT id, container_id, item_id, quantity, slot_index, metadata_json
+        FROM inventory_stacks
+        WHERE character_id = ? AND container_id = 'inventory' {cursor_clause}
+        ORDER BY slot_index, id
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+
+
+def serialize_currency(copper_total: int) -> dict:
+    # Preserve the numeric API and give browsers exact digits for large SQLite integers.
+    currency = {"copper_total": copper_total}
+    if copper_total > MAX_JS_SAFE_INTEGER:
+        currency["copper_total_text"] = str(copper_total)
+    return currency
+
+
+def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
+    item = {
+        "id": stack["id"],
+        "container_id": stack["container_id"],
+        "item_id": stack["item_id"],
+        "quantity": stack["quantity"],
+        "slot_index": stack["slot_index"],
+        "metadata": json.loads(stack["metadata_json"]),
+    }
+    if stack["quantity"] > MAX_JS_SAFE_INTEGER:
+        item["quantity_text"] = str(stack["quantity"])
+    return item
+
+
 def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_copper: int = 0) -> dict:
     derived = json.loads(character["derived_stats_json"])
     maximum = int((derived.get("hit_points") or {}).get("maximum", state["hp_current"]))
-    return {
+    snapshot = {
         "version": state["state_version"],
         "character": {
             "id": character["id"],
@@ -71,25 +139,17 @@ def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_c
             "temporary": state["hp_temporary"],
         },
         "injuries": state["injuries"],
-        "currency": {"copper_total": currency_copper},
+        "currency": serialize_currency(currency_copper),
         "tactic_id": state["tactic_id"],
         "location": {
             "id": state["current_location_id"],
             "name": LOCATION_NAMES.get(state["current_location_id"], state["current_location_id"]),
         },
         "time_of_day": state["time_of_day"],
-        "inventory": [
-            {
-                "id": stack["id"],
-                "container_id": stack["container_id"],
-                "item_id": stack["item_id"],
-                "quantity": stack["quantity"],
-                "slot_index": stack["slot_index"],
-                "metadata": json.loads(stack["metadata_json"]),
-            }
-            for stack in inventory
-        ],
     }
+    if inventory is not None:
+        snapshot["inventory"] = [serialize_inventory_stack(stack) for stack in inventory]
+    return snapshot
 
 
 def state_with_hp_maximum(character, state: sqlite3.Row) -> dict:
