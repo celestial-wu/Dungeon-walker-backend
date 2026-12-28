@@ -7,9 +7,13 @@ import sqlite3
 
 try:
     from .db import utc_now
+    from .economy_service import grant_initial_assets
+    from .equipment_service import equipment_rule
     from .game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
 except ImportError:
     from db import utc_now
+    from economy_service import grant_initial_assets
+    from equipment_service import equipment_rule
     from game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
 
 
@@ -29,7 +33,7 @@ def ensure_game_state(connection: sqlite3.Connection, character) -> sqlite3.Row:
     hit_points = derived.get("hit_points") or {}
     initial_hp = int(hit_points.get("current", hit_points.get("maximum", 1)))
     now = utc_now()
-    connection.execute(
+    inserted = connection.execute(
         """
         INSERT OR IGNORE INTO game_states
         (character_id, hp_current, created_at, updated_at)
@@ -37,6 +41,8 @@ def ensure_game_state(connection: sqlite3.Connection, character) -> sqlite3.Row:
         """,
         (character["id"], initial_hp, now, now),
     )
+    if inserted.rowcount:
+        grant_initial_assets(connection, character["id"])
     return connection.execute(
         "SELECT * FROM game_states WHERE character_id = ?",
         (character["id"],),
@@ -91,7 +97,9 @@ def load_container_stacks(
     params.append(limit)
     return connection.execute(
         f"""
-        SELECT id, container_id, item_id, quantity, slot_index, metadata_json
+        SELECT id, container_id, item_id, quantity, slot_index, metadata_json,
+               (SELECT slot_id FROM character_equipment WHERE inventory_stack_id = inventory_stacks.id)
+                   AS equipped_slot
         FROM inventory_stacks
         WHERE character_id = ? AND container_id = ? {cursor_clause}
         ORDER BY slot_index, id
@@ -118,11 +126,12 @@ def load_inventory_stacks(
     )
 
 
-def serialize_currency(copper_total: int) -> dict:
+def serialize_currency(copper_total: int, denominations=None) -> dict:
     # Preserve the numeric API and give browsers exact digits for large SQLite integers.
-    currency = {"copper_total": copper_total}
-    if copper_total > MAX_JS_SAFE_INTEGER:
-        currency["copper_total_text"] = str(copper_total)
+    currency = {"copper_total": copper_total, **(denominations or {})}
+    for field, amount in list(currency.items()):
+        if amount > MAX_JS_SAFE_INTEGER:
+            currency[field + "_text"] = str(amount)
     return currency
 
 
@@ -151,6 +160,10 @@ def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
     if definition is not None:
         item["display"] = _item_display(definition)
     if stack["container_id"] == "inventory":
+        if stack["equipped_slot"]:
+            item["equipped_slot"] = stack["equipped_slot"]
+        elif (rule := equipment_rule(stack["item_id"])):
+            item["equip_slot"] = rule["slot_id"]
         heal_hp = item_heal_hp(stack["item_id"])
         if heal_hp is not None:
             item["use"] = {"heal_hp": heal_hp}
@@ -159,7 +172,8 @@ def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
     return item
 
 
-def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_copper: int = 0) -> dict:
+def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_copper: int = 0, *,
+                         denominations=None, equipment=None) -> dict:
     derived = json.loads(character["derived_stats_json"])
     maximum = int((derived.get("hit_points") or {}).get("maximum", state["hp_current"]))
     snapshot = {
@@ -176,7 +190,9 @@ def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_c
             "temporary": state["hp_temporary"],
         },
         "injuries": state["injuries"],
-        "currency": serialize_currency(currency_copper),
+        "currency": serialize_currency(currency_copper, denominations),
+        "equipment": equipment or {},
+        "armor_class": derived.get("armor_class"),
         "tactic_id": state["tactic_id"],
         "location": {
             "id": state["current_location_id"],

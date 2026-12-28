@@ -7,8 +7,12 @@ import uuid
 
 try:
     from .db import utc_now
+    from .game_catalog import EXCHANGE_RATES
+    from .game_errors import GameActionError, validate_intent
 except ImportError:
     from db import utc_now
+    from game_catalog import EXCHANGE_RATES
+    from game_errors import GameActionError, validate_intent
 
 
 MAX_SQLITE_INTEGER = 2**63 - 1
@@ -127,6 +131,13 @@ def apply_currency_delta(
         """,
         (next_balance, now, character_id),
     )
+    # An explicit split survives credits and small debits. If a debit needs
+    # change, recalculate denominations from the new balance on the next read.
+    if delta_copper < 0:
+        connection.execute("""
+            DELETE FROM wallet_denominations WHERE character_id = ?
+            AND gold * gold_copper + silver * silver_copper > ?
+        """, (character_id, next_balance))
     connection.execute(
         """
         INSERT INTO currency_ledger
@@ -136,3 +147,61 @@ def apply_currency_delta(
         (str(uuid.uuid4()), character_id, action_event_id, delta_copper, next_balance, reason_code, now, sequence),
     )
     return next_balance
+
+
+def exchange_rates() -> dict:
+    if (isinstance(EXCHANGE_RATES, dict) and set(EXCHANGE_RATES) == {"gold", "silver"}
+            and all(type(n) is int for n in EXCHANGE_RATES.values())
+            and 1 < EXCHANGE_RATES["silver"] < EXCHANGE_RATES["gold"] <= 2**53 - 1
+            and EXCHANGE_RATES["gold"] % EXCHANGE_RATES["silver"] == 0):
+        return {**EXCHANGE_RATES, "copper": 1}
+    return {}
+
+
+def coin_counts(connection, character_id: str, total: int) -> dict:
+    rates = exchange_rates()
+    if not rates:
+        return {}
+    row = connection.execute("""
+        SELECT gold, silver FROM wallet_denominations
+        WHERE character_id = ? AND gold_copper = ? AND silver_copper = ?
+    """, (character_id, rates["gold"], rates["silver"])).fetchone()
+    if row:
+        gold, silver = row["gold"], row["silver"]
+        copper = total - gold * rates["gold"] - silver * rates["silver"]
+        if copper < 0:
+            raise GameActionError("INTERNAL_ERROR", "钱包面额数据异常", 500)
+    else:
+        gold, remainder = divmod(total, rates["gold"])
+        silver, copper = divmod(remainder, rates["silver"])
+    return {"gold": gold, "silver": silver, "copper": copper}
+
+
+def exchange_currency(connection, character_id: str, payload: dict) -> dict:
+    validate_intent(payload, "from_unit", "to_unit", quantity=True)
+    rates = exchange_rates()
+    if not rates:
+        raise GameActionError("ACTION_NOT_ALLOWED", "暂未开放货币兑换", 409)
+    source, target, quantity = payload["from_unit"], payload["to_unit"], payload["quantity"]
+    if source not in rates or target not in rates or source == target:
+        raise GameActionError("VALIDATION_FAILED", "请选择两种不同的有效币种", 422)
+    amount, remainder = divmod(quantity * rates[source], rates[target])
+    if remainder:
+        raise GameActionError("VALIDATION_FAILED", "兑换金额不能整除目标面额", 422)
+    total = ensure_wallet(connection, character_id)
+    coins = coin_counts(connection, character_id, total)
+    if coins[source] < quantity:
+        raise GameActionError("INSUFFICIENT_FUNDS", "来源币种数量不足", 422)
+    coins[source] -= quantity
+    coins[target] += amount
+    connection.execute("""
+        INSERT INTO wallet_denominations (character_id, gold, silver, gold_copper, silver_copper)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(character_id) DO UPDATE SET gold = excluded.gold, silver = excluded.silver,
+            gold_copper = excluded.gold_copper, silver_copper = excluded.silver_copper
+    """, (character_id, coins["gold"], coins["silver"], rates["gold"], rates["silver"]))
+    names = {"gold": "金币", "silver": "银币", "copper": "铜币"}
+    return {
+        "from_unit": source, "to_unit": target, "quantity": quantity, "received": amount,
+        "balance_after": total, "message": f"你将 {quantity} 枚{names[source]}兑换为 {amount} 枚{names[target]}。",
+    }

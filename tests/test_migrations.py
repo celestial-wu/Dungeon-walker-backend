@@ -5,9 +5,15 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import main
+import migrations
+from currency_service import apply_currency_delta
+from inventory_service import grant_inventory_item
+from tests.test_game_actions import valid_payload
 
 
 class MigrationTest(unittest.TestCase):
@@ -36,7 +42,7 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007"])
+        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008"])
         self.assertTrue(
             {
                 "users",
@@ -46,8 +52,39 @@ class MigrationTest(unittest.TestCase):
                 "inventory_grant_events",
                 "character_wallets",
                 "currency_ledger",
+                "character_equipment",
+                "shop_purchases",
+                "wallet_denominations",
             }.issubset(tables)
         )
+
+    def test_008_upgrades_existing_007_character_without_replacing_assets(self):
+        with patch.object(migrations, "MIGRATION_MODULES", migrations.MIGRATION_MODULES[:7]):
+            main.init_db()
+        client = main.app.test_client()
+        client.post("/api/v1/auth/register", json={"username": "migration", "password": "test-pass"})
+        character = client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        cid = character["id"]
+        with closing(main.connect_db()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("""
+                INSERT INTO game_states (character_id, hp_current, state_version, created_at, updated_at)
+                VALUES (?, 3, 8, 'before', 'before')
+            """, (cid,))
+            grant = grant_inventory_item(connection, cid, "old-coin", 7, "old-grant")
+            apply_currency_delta(connection, cid, 24, "old.credit", "old-credit")
+        main.init_db()
+        main.init_db()
+        state = client.get(f"/api/v1/game/{cid}/state").json["state"]
+        self.assertEqual((state["version"], state["hp"]["current"]), (8, 3))
+        self.assertEqual(state["currency"]["copper_total"], 24)
+        self.assertEqual(state["inventory"][0]["id"], grant["stack_id"])
+        self.assertEqual(state["inventory"][0]["quantity"], 7)
+        self.assertEqual(state["equipment"], {})
+        self.assertEqual(client.get(f"/api/v1/characters/{cid}").json["character"], character)
+        with closing(main.connect_db()) as connection:
+            self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_reinitialization_does_not_duplicate_migration_records(self):
         main.init_db()

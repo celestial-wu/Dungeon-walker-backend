@@ -39,6 +39,9 @@ REQUIRED_TABLES = {
     "inventory_grant_events",
     "character_wallets",
     "currency_ledger",
+    "character_equipment",
+    "shop_purchases",
+    "wallet_denominations",
 }
 
 

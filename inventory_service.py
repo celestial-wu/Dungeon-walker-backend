@@ -9,9 +9,11 @@ import uuid
 try:
     from .currency_service import MAX_SQLITE_INTEGER
     from .db import utc_now
+    from .game_catalog import BANK_RULES, INVENTORY_RULES, ITEM_WEIGHTS
 except ImportError:
     from currency_service import MAX_SQLITE_INTEGER
     from db import utc_now
+    from game_catalog import BANK_RULES, INVENTORY_RULES, ITEM_WEIGHTS
 
 
 class InventoryError(Exception):
@@ -46,6 +48,62 @@ def _canonical_metadata(metadata: dict) -> str:
         return canonical
     except (TypeError, ValueError, RecursionError, UnicodeEncodeError) as error:
         raise InventoryError("VALIDATION_FAILED", "物品 metadata 必须是有效 JSON", 422) from error
+
+
+def check_capacity(connection, character_id, container_id, item_id, quantity, *, new_stack):
+    """Check incoming items before either a grant or a container transfer."""
+    rules = BANK_RULES if container_id == "bank" else INVENTORY_RULES
+    limit = rules.get("max_stacks")
+    weight_limit = rules.get("max_weight")
+    if any(value is not None and (type(value) is not int or value < 1)
+           for value in (limit, weight_limit)):
+        raise InventoryError("INTERNAL_ERROR", "容器容量配置异常", 500)
+    if new_stack and limit is not None:
+        count = connection.execute(
+            "SELECT COUNT(*) FROM inventory_stacks WHERE character_id = ? AND container_id = ?",
+            (character_id, container_id),
+        ).fetchone()[0]
+        if count >= limit:
+            raise InventoryError("CAPACITY_EXCEEDED", "银行容量不足" if container_id == "bank" else "背包容量不足", 422)
+
+    if weight_limit is not None:
+        def weight(key):
+            value = ITEM_WEIGHTS.get(key)
+            if type(value) is not int or value < 0:
+                raise InventoryError("INTERNAL_ERROR", "物品重量配置异常", 500)
+            return value
+
+        rows = connection.execute(
+            "SELECT item_id, quantity FROM inventory_stacks WHERE character_id = ? AND container_id = ?",
+            (character_id, container_id),
+        )
+        total = sum(weight(row["item_id"]) * row["quantity"] for row in rows)
+        if total + weight(item_id) * quantity > weight_limit:
+            raise InventoryError("CAPACITY_EXCEEDED", "超出容器负重上限", 422)
+
+
+def require_unreserved(connection, stack, quantity):
+    if quantity == stack["quantity"] and connection.execute(
+        "SELECT 1 FROM character_equipment WHERE inventory_stack_id = ?", (stack["id"],)
+    ).fetchone():
+        raise InventoryError("ACTION_NOT_ALLOWED", "请先卸下已装备的物品", 409)
+
+
+def consume_stack(connection, character_id, stack, quantity):
+    """Consume a validated backpack selection without removing equipped units."""
+    require_unreserved(connection, stack, quantity)
+    remaining = stack["quantity"] - quantity
+    if remaining:
+        connection.execute("""
+            UPDATE inventory_stacks SET quantity = ?, updated_at = ?
+            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+        """, (remaining, utc_now(), stack["id"], character_id))
+    else:
+        connection.execute("""
+            DELETE FROM inventory_stacks
+            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
+        """, (stack["id"], character_id))
+    return remaining
 
 
 def grant_inventory_item(
@@ -112,6 +170,7 @@ def grant_inventory_item(
         """,
         (character_id, item_id, canonical_metadata),
     ).fetchone()
+    check_capacity(connection, character_id, "inventory", item_id, quantity, new_stack=stack is None)
     if stack is not None:
         next_quantity = stack["quantity"] + quantity
         if next_quantity > MAX_SQLITE_INTEGER:

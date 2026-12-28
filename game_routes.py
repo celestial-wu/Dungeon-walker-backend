@@ -10,7 +10,10 @@ from flask import Blueprint, current_app, jsonify, request, session
 try:
     from .auth import login_required
     from .csrf import csrf_is_valid, csrf_token
-    from .currency_service import ensure_wallet
+    from .currency_service import CurrencyError, coin_counts, ensure_wallet
+    from .economy_service import economy_catalog
+    from .equipment_service import load_equipment
+    from .inventory_service import InventoryError
     from .db import connect_db
     from .game_service import GameActionError, bank_is_accessible, execute_action
     from .game_state import (
@@ -21,7 +24,10 @@ try:
 except ImportError:
     from auth import login_required
     from csrf import csrf_is_valid, csrf_token
-    from currency_service import ensure_wallet
+    from currency_service import CurrencyError, coin_counts, ensure_wallet
+    from economy_service import economy_catalog
+    from equipment_service import load_equipment
+    from inventory_service import InventoryError
     from db import connect_db
     from game_service import GameActionError, bank_is_accessible, execute_action
     from game_state import (
@@ -32,6 +38,31 @@ except ImportError:
 
 
 game_api_bp = Blueprint("game_api", __name__)
+
+
+@game_api_bp.errorhandler(CurrencyError)
+@game_api_bp.errorhandler(InventoryError)
+@game_api_bp.errorhandler(GameActionError)
+def game_error(error):
+    return error_response(error.code, error.message, error.status, getattr(error, "fields", []))
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/economy")
+@login_required
+def get_economy(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "经济目录不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if not character:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        state = connection.execute(
+            "SELECT state_version, current_location_id FROM game_states WHERE character_id = ?",
+            (character_id,),
+        ).fetchone()
+        catalog = economy_catalog(connection, character, state["current_location_id"] if state else "camp")
+        return jsonify({"state_version": state["state_version"] if state else 1, **catalog})
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/bank")
@@ -90,6 +121,8 @@ def get_game_state(character_id: str):
             return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
         state = ensure_game_state(connection, character)
         currency_copper = ensure_wallet(connection, character_id)
+        denominations = coin_counts(connection, character_id, currency_copper)
+        equipment = load_equipment(connection, character_id)
         inventory = load_inventory_stacks(connection, character_id) if include_inventory == "1" else None
         logs = connection.execute(
             """
@@ -100,12 +133,14 @@ def get_game_state(character_id: str):
             """,
             (character_id, log_after, log_limit),
         ).fetchall()
+        snapshot = serialize_game_state(character, state, inventory, currency_copper,
+                                        denominations=denominations, equipment=equipment)
         connection.commit()
     serialized_logs = [serialize_log(row) for row in logs]
     next_cursor = serialized_logs[-1]["id"] if serialized_logs else log_after
     return jsonify({
         "csrf_token": csrf_token(),
-        "state": serialize_game_state(character, state, inventory, currency_copper),
+        "state": snapshot,
         "logs": serialized_logs,
         "next_log_cursor": next_cursor,
     })
@@ -159,11 +194,12 @@ def get_inventory(character_id: str):
                 return error_response("VALIDATION_FAILED", "背包游标无效", 422)
             after = (anchor["slot_index"], stack_id)
         rows = load_inventory_stacks(connection, character_id, after=after, limit=limit + 1)
+        denominations = coin_counts(connection, character_id, summary["copper_total"])
 
     has_more = len(rows) > limit
     return jsonify({
         "state_version": version,
-        "currency": serialize_currency(summary["copper_total"]),
+        "currency": serialize_currency(summary["copper_total"], denominations),
         "total_stacks": summary["total_stacks"],
         "inventory": [serialize_inventory_stack(row) for row in rows[:limit]],
         "has_more": has_more,

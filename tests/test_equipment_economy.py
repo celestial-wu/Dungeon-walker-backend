@@ -1,0 +1,365 @@
+"""Exercise the stage 2 actions without binding a socket or using a live database."""
+
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import game_catalog as catalog
+import game_service
+with tempfile.TemporaryDirectory() as import_dir, patch.dict(
+    os.environ, DUNGEON_DB_PATH=str(Path(import_dir) / "import.sqlite3")
+):
+    import main
+from database_audit import audit_database
+from inventory_service import grant_inventory_item
+from tests import economy_fixture as fixture
+from tests.test_game_actions import valid_payload
+
+
+BUY = {"offer_id": "scrap", "quantity": 2}
+CRAFT = {"recipe_id": "potion"}
+EARN = {"activity_id": "watch"}
+EXCHANGE = {"from_unit": "gold", "to_unit": "silver", "quantity": 1}
+
+
+class EquipmentEconomyTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "economy.sqlite3"
+        self.enter_patch(patch.dict(main.app.config, DATABASE=str(self.path), TESTING=True))
+        for key in vars(fixture):
+            if key.isupper():
+                self.enter_patch(patch.dict(getattr(catalog, key), deepcopy(getattr(fixture, key))))
+        main.init_db()
+        self.client = main.app.test_client()
+        self.client.post("/api/v1/auth/register", json={"username": "economy", "password": "test-pass"})
+        self.character = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        self.cid = self.character["id"]
+        self.url = "/api/v1/game/" + self.cid
+        self.token = None
+
+    def enter_patch(self, context):
+        context.start()
+        self.addCleanup(context.stop)
+
+    def state(self):
+        response = self.client.get(self.url + "/state")
+        self.assertEqual(response.status_code, 200, response.json)
+        self.token = response.json["csrf_token"]
+        return response.json["state"]
+
+    def rows(self, sql, args=()):
+        with closing(sqlite3.connect(self.path)) as conn:
+            return conn.execute(sql, args).fetchall()
+
+    def seed(self, item_id, quantity=1, metadata=None):
+        with closing(main.connect_db()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return grant_inventory_item(connection, self.cid, item_id, quantity, "seed-" + str(metadata), metadata)
+
+    def act(self, name, payload, version=1, key=None, *, error=None):
+        if not self.token:
+            self.state()
+        response = self.client.post(
+            self.url + "/actions",
+            json={"action": name, "expected_state_version": version, "payload": payload},
+            headers={"Idempotency-Key": key or f"{name}-{version}", "X-CSRF-Token": self.token},
+        )
+        if error:
+            self.assertEqual(response.json["error"]["code"], error, response.json)
+            self.assertGreaterEqual(response.status_code, 400)
+        else:
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json["state_version"], version + 1)
+            self.assertEqual(response.json["logs"][0]["detail"], {"action": name, **response.json["result"]})
+        return response.json
+
+    def test_catalog_read_only_owner_and_csrf(self):
+        path = self.url + "/economy"
+        other = main.app.test_client()
+        self.assertEqual(other.get(path).status_code, 401)
+        other.post("/api/v1/auth/register", json={"username": "visitor", "password": "test-pass"})
+        self.assertEqual(other.get(path).status_code, 404)
+        self.assertEqual(self.client.get(path + "?location_id=camp").status_code, 422)
+        info = self.client.get(path).json
+        self.assertEqual(info["state_version"], 1)
+        self.assertEqual(info["offers"], [{"id": "scrap", "name": "银质碎片", "price_copper": 5, "remaining": 3}])
+        self.assertEqual(info["activities"][0]["skill"], "察觉")
+        self.assertNotIn("dc", info["activities"][0])
+        self.assertEqual(info["recipes"][0]["ingredients"][0]["quantity"], 2)
+        self.assertEqual(self.client.post(self.url + "/actions", json={}).status_code, 403)
+        self.assertEqual(self.rows("SELECT * FROM game_states"), [])
+        self.assertEqual(self.rows("SELECT * FROM character_wallets"), [])
+        self.state()
+        body = {"action": "shop.buy", "expected_state_version": 1, "payload": BUY}
+        other_id = other.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        token = other.get(f"/api/v1/game/{other_id}/state").json["csrf_token"]
+        reply = other.post(self.url + "/actions", json=body, headers={"Idempotency-Key": "key", "X-CSRF-Token": token})
+        self.assertEqual(reply.status_code, 404)
+        self.assertFalse(self.rows("SELECT * FROM shop_purchases"))
+
+    def test_initial_assets_once_and_no_retroactive_grants(self):
+        first = self.state()
+        self.assertEqual(first["currency"], {"gold": 1, "silver": 2, "copper": 5, "copper_total": 125})
+        self.assertEqual([row["equip_slot"] for row in first["inventory"]], ["armor", "shield"])
+        catalog.INITIAL_ASSETS.update(copper=500, items={"healing-potion": 5})
+        self.assertEqual(self.state(), first)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM inventory_grant_events"), [(2,)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+
+    def test_failed_initialization_rolls_back_state_wallet_and_grants(self):
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=1):
+            response = self.client.get(self.url + "/state")
+            self.assertEqual(response.json["error"]["code"], "CAPACITY_EXCEEDED")
+        for table in ("game_states", "character_wallets", "inventory_stacks", "inventory_grant_events", "currency_ledger"):
+            self.assertEqual(self.rows(f"SELECT * FROM {table}"), [])
+        self.assertEqual(len(self.state()["inventory"]), 2)
+
+    def test_equipment_training_current_hp_level_up_and_removal(self):
+        armor, shield = self.state()["inventory"]
+        with sqlite3.connect(self.path) as connection:
+            connection.execute("UPDATE game_states SET hp_current=4, hp_temporary=2")
+            connection.execute("UPDATE characters SET experience_points=290")
+        equip = {"slot_id": "armor", "stack_id": armor["id"]}
+        first = self.act("equipment.equip", equip)
+        self.assertEqual(first["result"]["armor_class"], 17)
+        self.assertEqual(self.act("equipment.equip", equip), first)
+        self.act("equipment.equip", equip, 2, error="ACTION_NOT_ALLOWED")
+        self.act("equipment.equip", {"slot_id": "shield", "stack_id": shield["id"]}, 2)
+        state = self.state()
+        self.assertEqual(state["armor_class"], 19)
+        self.assertEqual(state["hp"], {"current": 4, "maximum": 12, "temporary": 2})
+        self.assertEqual(state["inventory"][0]["equipped_slot"], "armor")
+        self.assertEqual(state["equipment"]["shield"]["stack_id"], shield["id"])
+        main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0
+        self.act("exploration.start", {"location_id": "camp"}, 3)
+        self.assertEqual(self.state()["armor_class"], 19)
+        self.assertEqual(self.state()["hp"]["current"], 12)
+        self.assertEqual(self.state()["character"]["level"], 2)
+        self.act("equipment.unequip", {"slot_id": "armor"}, 4)
+        self.act("equipment.unequip", {"slot_id": "shield"}, 5)
+        self.assertEqual(self.state()["armor_class"], 12)
+        self.assertEqual(self.state()["equipment"], {})
+        self.assertEqual(self.state()["hp"], {"current": 12, "maximum": 20, "temporary": 2})
+        self.act("equipment.unequip", {"slot_id": "shield"}, 6, error="ACTION_NOT_ALLOWED")
+
+    def test_cannot_equip_foreign_bank_untrained_or_wrong_slot(self):
+        armor, shield = self.state()["inventory"]
+        self.act("equipment.equip", {"slot_id": "shield", "stack_id": armor["id"]}, error="ACTION_NOT_ALLOWED")
+        self.act("equipment.equip", {"slot_id": "head", "stack_id": armor["id"]}, error="VALIDATION_FAILED")
+        other_id = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        foreign = self.client.get(f"/api/v1/game/{other_id}/state").json["state"]["inventory"][0]
+        self.act("equipment.equip", {"slot_id": "armor", "stack_id": foreign["id"]}, error="CONTENT_NOT_FOUND")
+        derived = self.character["derived"]
+        derived.update(armor_training=[], shield_training=False)
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("UPDATE characters SET derived_stats_json=? WHERE id=?", (json.dumps(derived), self.cid))
+        for stack in (armor, shield):
+            self.act("equipment.equip", {"slot_id": stack["equip_slot"], "stack_id": stack["id"]},
+                     error="ACTION_NOT_ALLOWED")
+        self.act("bank.deposit", {"stack_id": armor["id"], "quantity": 1})
+        self.act("equipment.equip", {"slot_id": "armor", "stack_id": armor["id"]}, 2, error="CONTENT_NOT_FOUND")
+
+    def test_equipped_unit_is_reserved_for_all_inventory_paths(self):
+        armor = self.state()["inventory"][0]
+        self.seed("test-mail", 1)
+        self.act("equipment.equip", {"slot_id": "armor", "stack_id": armor["id"]})
+        selection = {"stack_id": armor["id"], "quantity": 1}
+        self.act("inventory.move", {**selection, "container_id": "bank"}, 2)
+        before = self.state()
+        self.assertEqual(before["inventory"][0]["quantity"], 1)
+        for action in ("bank.deposit", "inventory.drop"):
+            self.act(action, selection, 3, error="ACTION_NOT_ALLOWED")
+        with patch.dict(catalog.ITEM_USE_RULES, {"test-mail": {"heal_hp": 1}}):
+            with sqlite3.connect(self.path) as conn:
+                conn.execute("UPDATE game_states SET hp_current=1")
+            self.act("inventory.use", selection, 3, error="ACTION_NOT_ALLOWED")
+        catalog.CRAFT_RECIPES["potion"]["ingredients"] = {"test-mail": 1}
+        self.act("craft.start", CRAFT, 3, error="INSUFFICIENT_ITEMS")
+        self.assertEqual(self.state()["inventory"], before["inventory"])
+        self.assertEqual(self.state()["version"], 3)
+        self.assertEqual(self.client.delete("/api/v1/characters/" + self.cid).status_code, 204)
+        self.assertFalse(self.rows("SELECT * FROM character_equipment"))
+
+    def test_purchase_crafting_replay_and_ledger_reconciliation(self):
+        self.state()
+        first = self.act("shop.buy", BUY)
+        self.assertEqual(first["result"]["balance_after"], 115)
+        self.assertEqual(self.act("shop.buy", BUY), first)
+        self.act("shop.buy", {**BUY, "quantity": 1}, key="shop.buy-1", error="IDEMPOTENCY_KEY_REUSED")
+        self.act("shop.buy", BUY, 2, error="ACTION_NOT_ALLOWED")
+        self.assertEqual(self.client.get(self.url + "/economy").json["offers"][0]["remaining"], 1)
+        crafted = self.act("craft.start", CRAFT, 2)
+        self.assertEqual(self.act("craft.start", CRAFT, 2), crafted)
+        self.assertEqual(self.state()["time_of_day"], "night")
+        self.assertEqual(self.state()["currency"]["copper_total"], 112)
+        self.assertEqual([s["item_id"] for s in self.state()["inventory"]], ["test-mail", "test-shield", "healing-potion"])
+        self.act("craft.start", CRAFT, 3, error="INSUFFICIENT_ITEMS")
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (-10,), (-3,)])
+        self.assertEqual(self.rows("SELECT action_event_id FROM shop_purchases"), [(first["logs"][0]["event_id"],)])
+        with closing(main.connect_db()) as conn:
+            self.assertTrue(audit_database(conn)["ok"])
+
+    def test_crafting_uses_multiple_stacks_and_frees_capacity_before_output(self):
+        self.seed("silver-scrap", 1, {"grade": "A"})
+        self.seed("silver-scrap", 1, {"grade": "B"})
+        self.state()
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=4):
+            result = self.act("craft.start", CRAFT)["result"]
+        self.assertEqual(len(result["consumed"]), 2)
+        self.assertEqual(len(self.state()["inventory"]), 3)
+
+    def test_insufficient_funds_and_failure_after_debit_or_consumption(self):
+        before = self.state()
+        with patch.dict(catalog.SHOP_OFFERS["scrap"], price_copper=100):
+            self.act("shop.buy", BUY, error="INSUFFICIENT_FUNDS")
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=2):
+            self.act("shop.buy", BUY, error="CAPACITY_EXCEEDED")
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.rows("SELECT * FROM shop_purchases"))
+        self.seed("silver-scrap", 3)
+        before = self.state()
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=3):
+            self.act("craft.start", CRAFT, error="CAPACITY_EXCEEDED")
+        with patch.dict(catalog.CRAFT_RECIPES["potion"], cost_copper=126):
+            self.act("craft.start", CRAFT, error="INSUFFICIENT_FUNDS")
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+
+    def test_roll_and_reward_are_server_owned_even_on_replay(self):
+        source = Mock(side_effect=[0, 0.999999999, 0.45])
+        main.app.config["GAME_RANDOM_SOURCE"] = source
+        failed = self.act("income.start", EARN)
+        self.assertEqual(failed["result"]["die"], 1)
+        self.assertFalse(failed["result"]["success"])
+        self.assertEqual(self.state()["time_of_day"], "night")
+        self.assertEqual(self.act("income.start", EARN), failed)
+        success = self.act("income.start", EARN, 2)
+        self.assertEqual(success["result"]["die"], 20)
+        self.assertEqual(success["result"]["reward_copper"], 8)
+        self.assertEqual(self.act("income.start", EARN, 2), success)
+        boundary = self.act("income.start", EARN, 3)["result"]
+        self.assertEqual(boundary["die"] + boundary["bonus"], boundary["dc"])
+        self.assertTrue(boundary["success"])
+        self.assertEqual(source.call_count, 3)
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (8,), (8,)])
+
+    def test_exact_exchange_preserves_total_and_can_make_change(self):
+        self.state()
+        first = self.act("currency.exchange", EXCHANGE)
+        self.assertEqual(self.act("currency.exchange", EXCHANGE), first)
+        expected = {"gold": 0, "silver": 12, "copper": 5, "copper_total": 125}
+        self.assertEqual(self.state()["currency"], expected)
+        self.assertEqual(self.client.get(self.url + "/inventory").json["currency"], expected)
+        self.act("currency.exchange", EXCHANGE, 2, error="INSUFFICIENT_FUNDS")
+        self.act("currency.exchange", {**EXCHANGE, "from_unit": "copper"}, 2, error="VALIDATION_FAILED")
+        self.act("currency.exchange", {**EXCHANGE, "to_unit": "gold"}, 2, error="VALIDATION_FAILED")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM currency_ledger"), [(1,)])
+        self.act("shop.buy", BUY, 2)
+        self.assertEqual(self.state()["currency"], {"gold": 1, "silver": 1, "copper": 5, "copper_total": 115})
+
+    def test_invalid_rules_and_disabled_catalog_do_not_grant_assets(self):
+        before = self.state()
+        for rules, action, payload in (
+            (catalog.SHOP_OFFERS, "shop.buy", BUY),
+            (catalog.CRAFT_RECIPES, "craft.start", CRAFT),
+            (catalog.INCOME_ACTIVITIES, "income.start", EARN),
+            (catalog.EXCHANGE_RATES, "currency.exchange", EXCHANGE),
+        ):
+            with patch.dict(rules, clear=True):
+                self.act(action, payload, error="ACTION_NOT_ALLOWED")
+        with patch.dict(catalog.SHOP_OFFERS["scrap"], price_copper=True):
+            with self.assertLogs("economy_service", level="ERROR"):
+                self.act("shop.buy", BUY, error="INTERNAL_ERROR")
+        self.assertEqual(self.state(), before)
+
+    def test_unknown_ids_forged_fields_and_invalid_quantities(self):
+        before = self.state()
+        for name, payload in (
+            ("shop.buy", {**BUY, "price_copper": 0}), ("income.start", {**EARN, "die": 20}),
+            ("craft.start", {**CRAFT, "output_quantity": 9}), ("currency.exchange", {**EXCHANGE, "rate": 2}),
+            ("equipment.equip", {"slot_id": "armor", "stack_id": "test", "armor_class": 50}),
+            ("inventory.move", {"stack_id": "test", "quantity": 1, "container_id": "other"}),
+            ("income.start", {"activity_id": []}),
+        ):
+            self.act(name, payload, error="VALIDATION_FAILED")
+        for quantity in (0, -1, True, 1.5, "3", 2**63):
+            self.act("shop.buy", {**BUY, "quantity": quantity}, error="VALIDATION_FAILED")
+        self.act("shop.buy", {**BUY, "offer_id": "missing"}, error="CONTENT_NOT_FOUND")
+        self.assertEqual(self.state(), before)
+
+    def test_location_class_level_and_travel_fee(self):
+        with patch.dict(catalog.CRAFT_RECIPES["potion"], class_ids={"wizard"}):
+            self.act("craft.start", CRAFT, error="ACTION_NOT_ALLOWED")
+        with patch.dict(catalog.INCOME_ACTIVITIES["watch"], minimum_level=2):
+            self.act("income.start", EARN, error="ACTION_NOT_ALLOWED")
+        with patch.dict(catalog.TRAVEL_RULES, cost_copper=126):
+            self.act("travel.move", {"destination_id": "river"}, error="INSUFFICIENT_FUNDS")
+        with patch.dict(catalog.TRAVEL_RULES, cost_copper=5):
+            self.act("travel.move", {"destination_id": "river"})
+        self.assertEqual(self.state()["currency"]["copper_total"], 120)
+        self.assertEqual(self.client.get(self.url + "/economy").json["offers"], [])
+        for name, payload in (("shop.buy", BUY), ("income.start", EARN), ("craft.start", CRAFT)):
+            self.act(name, payload, 2, error="ACTION_NOT_ALLOWED")
+
+    def test_weight_limit_on_merge_bank_restriction_and_withdraw_capacity(self):
+        self.state()
+        self.seed("silver-scrap", 1)
+        with patch.dict(catalog.ITEM_WEIGHTS, {"test-mail": 1, "test-shield": 1, "silver-scrap": 2}):
+            with patch.dict(catalog.INVENTORY_RULES, max_weight=7):
+                self.act("shop.buy", BUY, error="CAPACITY_EXCEEDED")
+        stack_id = self.state()["inventory"][-1]["id"]
+        selection = {"stack_id": stack_id, "quantity": 1}
+        with patch.dict(catalog.BANK_RULES, blocked_item_ids={"silver-scrap"}):
+            self.act("bank.deposit", selection, error="ACTION_NOT_ALLOWED")
+        self.act("bank.deposit", selection)
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=2):
+            self.act("bank.withdraw", selection, 2, error="CAPACITY_EXCEEDED")
+        self.act("inventory.move", {**selection, "container_id": "inventory"}, 2)
+        self.assertEqual(self.state()["inventory"][-1]["id"], stack_id)
+
+    def test_log_failure_rolls_back_equipment_and_shop_and_allows_same_key_retry(self):
+        before = self.state()
+        payload = {"slot_id": "armor", "stack_id": before["inventory"][0]["id"]}
+        with patch.object(game_service, "_write_action_log", side_effect=RuntimeError("test rollback")):
+            for name, body in (("equipment.equip", payload), ("shop.buy", BUY)):
+                with self.assertRaises(RuntimeError):
+                    self.act(name, body)
+                self.assertEqual(self.state(), before)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM inventory_grant_events"), [(2,)])
+        self.assertFalse(self.rows("SELECT * FROM shop_purchases"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.act("shop.buy", BUY)
+
+    def test_two_characters_compete_for_last_stock(self):
+        other = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        catalog.SHOP_OFFERS["scrap"]["stock"] = 2
+        gate = threading.Barrier(2)
+        body = {"action": "shop.buy", "payload": BUY, "expected_state_version": 1}
+
+        def attempt(character):
+            with closing(main.connect_db()) as connection:
+                gate.wait(timeout=5)
+                try:
+                    game_service.execute_action(connection, character["id"], character["owner_id"], body, "purchase")
+                    return "ok"
+                except game_service.GameActionError as error:
+                    return error.code
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(attempt, (self.character, other)))
+        self.assertCountEqual(results, ["ok", "ACTION_NOT_ALLOWED"])
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM shop_purchases"), [(2,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(1,)])
+        self.assertEqual(self.rows("SELECT SUM(quantity) FROM inventory_stacks WHERE item_id='silver-scrap'"), [(2,)])

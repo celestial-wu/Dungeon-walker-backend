@@ -11,10 +11,12 @@ import sqlite3
 
 try:
     from .character_rules import recalculate_stats
+    from .equipment_service import equipped_stats
     from .progression import experience_cap_for_level, level_for_experience
     from .serializers import serialize_character
 except ImportError:
     from character_rules import recalculate_stats
+    from equipment_service import equipped_stats
     from progression import experience_cap_for_level, level_for_experience
     from serializers import serialize_character
 
@@ -53,7 +55,7 @@ def award_experience(
 
         if level > row["level"]:
             character["level"] = level
-            updated_derived = recalculate_stats(character)
+            updated_derived = recalculate_stats(character, equipment=equipped_stats(connection, character_id))
             old_hp = derived.get("hit_points") or {}
             new_hp = updated_derived.get("hit_points") or {}
             if old_hp.get("maximum") is not None and new_hp.get("maximum") is not None:

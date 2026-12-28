@@ -13,6 +13,7 @@ import uuid
 try:
     from .currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from .db import utc_now
+    from .game_errors import GameActionError, validate_intent
     from .game_catalog import (
         BANK_RULES,
         EXPLORATION_ALLOWED_LOCATION_IDS,
@@ -31,11 +32,14 @@ try:
         item_heal_hp,
     )
     from .game_state import MAX_JS_SAFE_INTEGER, ensure_game_state, load_owned_character, state_with_hp_maximum
-    from .inventory_service import InventoryError, grant_inventory_item
+    from .equipment_service import change_equipment
+    from .economy_service import CATALOGS, execute_economy
+    from .inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from .progression_service import award_experience
 except ImportError:
     from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
+    from game_errors import GameActionError, validate_intent
     from game_catalog import (
         BANK_RULES,
         EXPLORATION_ALLOWED_LOCATION_IDS,
@@ -54,17 +58,10 @@ except ImportError:
         item_heal_hp,
     )
     from game_state import MAX_JS_SAFE_INTEGER, ensure_game_state, load_owned_character, state_with_hp_maximum
-    from inventory_service import InventoryError, grant_inventory_item
+    from equipment_service import change_equipment
+    from economy_service import CATALOGS, execute_economy
+    from inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from progression_service import award_experience
-
-
-class GameActionError(Exception):
-    def __init__(self, code: str, message: str, status: int, fields=None):
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status = status
-        self.fields = fields or []
 
 
 def request_hash(payload: dict) -> str:
@@ -79,6 +76,8 @@ def _validate_action_payload(payload: dict) -> tuple[str, int, dict]:
     expected_version = payload.get("expected_state_version")
     action_payload = payload.get("payload", {})
     fields = []
+    for name in sorted(set(payload) - {"action", "expected_state_version", "payload"}):
+        fields.append({"field": name, "message": "字段不允许由客户端提交"})
     if not isinstance(action, str) or not action.strip():
         fields.append({"field": "action", "message": "必须是非空字符串"})
     if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 1:
@@ -222,33 +221,9 @@ def _load_inventory_selection(
     return stack, quantity
 
 
-def _consume_inventory_stack(
-    connection: sqlite3.Connection, character_id: str, stack: sqlite3.Row, quantity: int,
-) -> int:
-    remaining = stack["quantity"] - quantity
-    if remaining:
-        connection.execute(
-            """
-            UPDATE inventory_stacks
-            SET quantity = ?, updated_at = ?
-            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
-            """,
-            (remaining, utc_now(), stack["id"], character_id),
-        )
-    else:
-        connection.execute(
-            """
-            DELETE FROM inventory_stacks
-            WHERE id = ? AND character_id = ? AND container_id = 'inventory'
-            """,
-            (stack["id"], character_id),
-        )
-    return remaining
-
-
 def _execute_inventory_drop(connection: sqlite3.Connection, state: dict, payload: dict) -> dict:
     stack, quantity = _load_inventory_selection(connection, state["character_id"], payload, "丢弃")
-    remaining = _consume_inventory_stack(connection, state["character_id"], stack, quantity)
+    remaining = consume_stack(connection, state["character_id"], stack, quantity)
     connection.execute(
         """
         UPDATE game_states
@@ -288,7 +263,7 @@ def _execute_inventory_use(connection: sqlite3.Connection, state: dict, payload:
     if after <= before:
         raise GameActionError("ACTION_NOT_ALLOWED", "生命值已满，无需使用该物品", 409)
 
-    remaining = _consume_inventory_stack(connection, state["character_id"], stack, quantity)
+    remaining = consume_stack(connection, state["character_id"], stack, quantity)
     connection.execute(
         """
         UPDATE game_states
@@ -388,6 +363,9 @@ def _execute_bank_transfer(
         raise GameActionError("CONTENT_NOT_FOUND", f"{name}物品堆叠不存在", 404)
     if quantity > stack["quantity"]:
         raise GameActionError("INSUFFICIENT_ITEMS", "物品数量不足", 422)
+    require_unreserved(connection, stack, quantity)
+    if direction == "deposit" and stack["item_id"] in BANK_RULES.get("blocked_item_ids", ()):
+        raise GameActionError("ACTION_NOT_ALLOWED", "该物品不能存入银行", 409)
 
     destination = connection.execute(
         """
@@ -399,6 +377,8 @@ def _execute_bank_transfer(
         (state["character_id"], destination_container, stack["item_id"], stack["metadata_json"]),
     ).fetchone()
     destination_created = destination is None
+    check_capacity(connection, state["character_id"], destination_container,
+                   stack["item_id"], quantity, new_stack=destination_created)
     destination_quantity = quantity
     destination_stack_id = stack["id"]
 
@@ -422,16 +402,6 @@ def _execute_bank_transfer(
         )
         destination_stack_id = destination["id"]
     else:
-        bank_stack_count = connection.execute(
-            """
-            SELECT COUNT(*) FROM inventory_stacks
-            WHERE character_id = ? AND container_id = 'bank'
-            """,
-            (state["character_id"],),
-        ).fetchone()[0]
-        if destination_container == "bank" and bank_stack_count >= max_stacks:
-            raise GameActionError("CAPACITY_EXCEEDED", "银行容量不足", 422)
-
         next_slot = connection.execute(
             """
             SELECT COALESCE(MAX(slot_index), -1) + 1
@@ -566,7 +536,8 @@ def _execute_rest(connection: sqlite3.Connection, state: dict, payload: dict) ->
     }
 
 
-def _execute_travel(connection: sqlite3.Connection, character, state: dict, payload: dict) -> dict:
+def _execute_travel(connection: sqlite3.Connection, character, state: dict, payload: dict, event_id: str) -> dict:
+    validate_intent(payload, "destination_id")
     destination_id = payload.get("destination_id")
     if not isinstance(destination_id, str) or not destination_id:
         raise GameActionError(
@@ -584,6 +555,12 @@ def _execute_travel(connection: sqlite3.Connection, character, state: dict, payl
         raise GameActionError("ACTION_NOT_ALLOWED", "当前地点没有通往该目的地的路线", 409)
     if character["level"] < destination["minimum_level"]:
         raise GameActionError("ACTION_NOT_ALLOWED", "角色等级不足，无法前往该地点", 409)
+
+    cost = TRAVEL_RULES["cost_copper"]
+    if type(cost) is not int or not 0 <= cost <= MAX_SQLITE_INTEGER:
+        raise GameActionError("INTERNAL_ERROR", "旅行费用配置异常", 500)
+    if cost:
+        apply_currency_delta(connection, character["id"], -cost, "travel.move", event_id)
 
     next_time = state["time_of_day"]
     if TRAVEL_RULES["advance_time"]:
@@ -810,7 +787,9 @@ def _write_action_log(
     }
     if action == "travel.move":
         messages[action] = f"你抵达了{result['destination_name']}。"
-    elif action in ("exploration.start", "inventory.drop", "inventory.use"):
+    elif action == "inventory.move":
+        messages[action] = messages["bank." + result["direction"]]
+    elif "message" in result:
         messages[action] = result["message"]
     connection.execute(
         """
@@ -874,6 +853,18 @@ def execute_action(
             result = _execute_inventory_drop(connection, state, action_payload)
         elif action == "inventory.use":
             result = _execute_inventory_use(connection, state, action_payload)
+        elif action in ("equipment.equip", "equipment.unequip"):
+            result = change_equipment(connection, character, state, action, action_payload)
+        elif action in CATALOGS or action == "currency.exchange":
+            result = execute_economy(connection, character, state, action, action_payload, event_id, random_source)
+        elif action == "inventory.move":
+            validate_intent(action_payload, "stack_id", "container_id", quantity=True)
+            target = action_payload["container_id"]
+            if target not in ("inventory", "bank"):
+                raise GameActionError("VALIDATION_FAILED", "不支持该目标容器", 422)
+            selection = {key: action_payload[key] for key in ("stack_id", "quantity")}
+            direction = "deposit" if target == "bank" else "withdraw"
+            result = _execute_bank_transfer(connection, state, selection, direction)
         elif action == "bank.deposit":
             result = _execute_bank_transfer(connection, state, action_payload, "deposit")
         elif action == "bank.withdraw":
@@ -881,7 +872,7 @@ def execute_action(
         elif action == "rest.start":
             result = _execute_rest(connection, state, action_payload)
         elif action == "travel.move":
-            result = _execute_travel(connection, character, state, action_payload)
+            result = _execute_travel(connection, character, state, action_payload, event_id)
         elif action == "exploration.start":
             result = _execute_exploration(connection, character, state, action_payload, event_id, random_source)
         else:
@@ -915,6 +906,9 @@ def execute_action(
         )
         connection.commit()
         return response
+    except (InventoryError, CurrencyError) as error:
+        connection.rollback()
+        raise GameActionError(error.code, error.message, error.status) from error
     except Exception:
         connection.rollback()
         raise

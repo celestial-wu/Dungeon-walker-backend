@@ -122,3 +122,14 @@ BANK_RULES = {
     "access_location_ids": set(),
     "max_stacks": None,
 }
+
+# No new live economy content until the corresponding product rules are set.
+# All item references must exist in ITEM_CATALOG. Weights use one integer unit.
+INITIAL_ASSETS: dict = {}
+INVENTORY_RULES: dict = {}
+ITEM_WEIGHTS: dict[str, int] = {}
+EQUIPMENT_RULES: dict[str, dict] = {}
+SHOP_OFFERS: dict[str, dict] = {}
+CRAFT_RECIPES: dict[str, dict] = {}
+INCOME_ACTIVITIES: dict[str, dict] = {}
+EXCHANGE_RATES: dict[str, int] = {}

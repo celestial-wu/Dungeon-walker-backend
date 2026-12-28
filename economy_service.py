@@ -1,0 +1,259 @@
+"""Server-owned price, crafting and skill checks inside the game action transaction."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import secrets
+import sqlite3
+
+try:
+    from .config import CATALOG
+    from .currency_service import MAX_SQLITE_INTEGER, apply_currency_delta, exchange_currency, exchange_rates
+    from .db import utc_now
+    from .game_catalog import (
+        CRAFT_RECIPES, INCOME_ACTIVITIES, INITIAL_ASSETS, ITEM_CATALOG, SHOP_OFFERS,
+        TIME_OF_DAY_NEXT, TRAVEL_LOCATIONS,
+    )
+    from .game_errors import GameActionError, validate_intent
+    from .inventory_service import consume_stack, grant_inventory_item
+except ImportError:
+    from config import CATALOG
+    from currency_service import MAX_SQLITE_INTEGER, apply_currency_delta, exchange_currency, exchange_rates
+    from db import utc_now
+    from game_catalog import (
+        CRAFT_RECIPES, INCOME_ACTIVITIES, INITIAL_ASSETS, ITEM_CATALOG, SHOP_OFFERS,
+        TIME_OF_DAY_NEXT, TRAVEL_LOCATIONS,
+    )
+    from game_errors import GameActionError, validate_intent
+    from inventory_service import consume_stack, grant_inventory_item
+
+
+MAX_JS_INTEGER = 2**53 - 1
+CATALOGS = {
+    "shop.buy": ("offer_id", SHOP_OFFERS),
+    "craft.start": ("recipe_id", CRAFT_RECIPES),
+    "income.start": ("activity_id", INCOME_ACTIVITIES),
+}
+
+
+def _valid_amount(value, minimum=1):
+    return type(value) is int and minimum <= value <= MAX_SQLITE_INTEGER
+
+
+def _valid_items(items):
+    return isinstance(items, dict) and all(
+        item in ITEM_CATALOG and _valid_amount(quantity) for item, quantity in items.items()
+    )
+
+
+def grant_initial_assets(connection, character_id):
+    """Called only when the first authoritative game state is inserted."""
+    if not INITIAL_ASSETS:
+        return
+    if (not isinstance(INITIAL_ASSETS, dict) or set(INITIAL_ASSETS) - {"copper", "items"}
+            or not _valid_amount(INITIAL_ASSETS.get("copper", 0), 0)
+            or not _valid_items(INITIAL_ASSETS.get("items", {}))):
+        raise GameActionError("INTERNAL_ERROR", "初始资产配置异常", 500)
+    event = f"initial:{character_id}"
+    if INITIAL_ASSETS.get("copper"):
+        apply_currency_delta(connection, character_id, INITIAL_ASSETS["copper"], "initial.assets", event)
+    for index, (item_id, count) in enumerate(sorted(INITIAL_ASSETS.get("items", {}).items())):
+        grant_inventory_item(connection, character_id, item_id, count, f"{event}:{index}")
+
+
+def _valid_rule(action, rule):
+    if not isinstance(rule, dict):
+        return False
+    locations = rule.get("location_ids")
+    classes = rule.get("class_ids", set())
+    if (not isinstance(locations, (set, frozenset)) or not locations or not locations <= TRAVEL_LOCATIONS.keys()
+            or not isinstance(classes, (set, frozenset)) or not classes <= CATALOG["classes"].keys()
+            or not _valid_amount(rule.get("minimum_level", 1))):
+        return False
+    allowed = {"location_ids", "class_ids", "minimum_level"}
+    if action == "shop.buy":
+        allowed |= {"item_id", "price_copper", "discount_copper", "stock", "limit_per_character"}
+        return (
+            rule.keys() <= allowed and isinstance(rule.get("item_id"), str) and rule["item_id"] in ITEM_CATALOG
+            and _valid_amount(rule.get("price_copper")) and _valid_amount(rule.get("discount_copper", 0), 0)
+            and rule.get("discount_copper", 0) < rule["price_copper"]
+            and _valid_amount(rule.get("stock"), 0) and _valid_amount(rule.get("limit_per_character"))
+        )
+    if type(rule.get("advance_time")) is not bool:
+        return False
+    allowed.add("advance_time")
+    if action == "craft.start":
+        allowed |= {"ingredients", "output_id", "output_quantity", "cost_copper"}
+        return (
+            rule.keys() <= allowed and bool(rule.get("ingredients")) and _valid_items(rule["ingredients"])
+            and isinstance(rule.get("output_id"), str) and rule["output_id"] in ITEM_CATALOG
+            and _valid_amount(rule.get("output_quantity")) and _valid_amount(rule.get("cost_copper"), 0)
+        )
+    allowed |= {"name", "skill_id", "dc", "reward_copper"}
+    return (
+        rule.keys() <= allowed and isinstance(rule.get("name"), str) and bool(rule["name"].strip())
+        and isinstance(rule.get("skill_id"), str) and rule["skill_id"] in CATALOG["skills"]
+        and _valid_amount(rule.get("dc")) and _valid_amount(rule.get("reward_copper"))
+    )
+
+
+def _eligible(rule, character, location):
+    return (location in rule["location_ids"] and character["level"] >= rule.get("minimum_level", 1)
+            and (not rule.get("class_ids") or character["class_id"] in rule["class_ids"]))
+
+
+def _remaining(connection, character_id, offer_id, rule):
+    row = connection.execute("""
+        SELECT COALESCE(SUM(quantity), 0) AS sold,
+               COALESCE(SUM(CASE WHEN character_id = ? THEN quantity ELSE 0 END), 0) AS purchased
+        FROM shop_purchases WHERE offer_id = ?
+    """, (character_id, offer_id)).fetchone()
+    return max(0, min(rule["stock"] - row["sold"], rule["limit_per_character"] - row["purchased"]))
+
+
+def _unit_price(rule):
+    return rule["price_copper"] - rule.get("discount_copper", 0)
+
+
+def _with_exact_text(result):
+    for key, value in list(result.items()):
+        if type(value) is int and abs(value) > MAX_JS_INTEGER:
+            result[key + "_text"] = str(value)
+    return result
+
+
+def economy_catalog(connection, character, location):
+    """Expose only available choices, never the internal rule dictionaries."""
+    result = {"offers": [], "recipes": [], "activities": [], "rates": exchange_rates()}
+    for action, (_, definitions) in CATALOGS.items():
+        for key, rule in definitions.items():
+            if not _valid_rule(action, rule) or not _eligible(rule, character, location):
+                continue
+            if action == "shop.buy":
+                result["offers"].append(_with_exact_text({
+                    "id": key, "name": ITEM_CATALOG[rule["item_id"]]["name"], "price_copper": _unit_price(rule),
+                    "remaining": _remaining(connection, character["id"], key, rule),
+                }))
+            elif action == "craft.start":
+                result["recipes"].append(_with_exact_text({
+                    "id": key, "name": ITEM_CATALOG[rule["output_id"]]["name"],
+                    "quantity": rule["output_quantity"], "cost_copper": rule["cost_copper"],
+                    "ingredients": [_with_exact_text({"name": ITEM_CATALOG[item]["name"], "quantity": count})
+                                    for item, count in rule["ingredients"].items()],
+                    "advance_time": rule["advance_time"],
+                }))
+            else:
+                result["activities"].append(_with_exact_text({
+                    "id": key, "name": rule["name"], "skill": CATALOG["skill_names"][rule["skill_id"]],
+                    "reward_copper": rule["reward_copper"], "advance_time": rule["advance_time"],
+                }))
+    return result
+
+
+def _buy(connection, character_id, offer_id, rule, quantity, event_id):
+    if quantity > _remaining(connection, character_id, offer_id, rule):
+        raise GameActionError("ACTION_NOT_ALLOWED", "库存不足或超出角色限购数量", 409)
+    price = _unit_price(rule)
+    cost = price * quantity
+    if cost > MAX_SQLITE_INTEGER:
+        raise GameActionError("VALIDATION_FAILED", "购买金额超出可保存范围", 422)
+    balance = apply_currency_delta(connection, character_id, -cost, "shop.buy", event_id)
+    item = rule["item_id"]
+    grant = grant_inventory_item(connection, character_id, item, quantity, event_id)
+    connection.execute("""
+        INSERT INTO shop_purchases (action_event_id, offer_id, character_id, quantity, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    """, (event_id, offer_id, character_id, quantity, utc_now()))
+    return {
+        "offer_id": offer_id, "item": _with_exact_text(grant), "unit_price_copper": price,
+        "cost_copper": cost, "balance_after": balance,
+        "message": f"你花费 {cost} 铜币购买了{ITEM_CATALOG[item]['name']} × {quantity}。",
+    }
+
+
+def _craft(connection, character_id, recipe_id, rule, event_id):
+    selections = []
+    for item_id, needed in rule["ingredients"].items():
+        rows = connection.execute("""
+            SELECT s.id, s.quantity, e.slot_id FROM inventory_stacks AS s
+            LEFT JOIN character_equipment AS e ON e.inventory_stack_id = s.id
+            WHERE s.character_id = ? AND s.container_id = 'inventory' AND s.item_id = ?
+            ORDER BY s.slot_index, s.id
+        """, (character_id, item_id))
+        for stack in rows:
+            available = stack["quantity"] - int(stack["slot_id"] is not None)
+            used = min(available, needed)
+            if used:
+                selections.append((item_id, stack, used))
+                needed -= used
+            if not needed:
+                break
+        if needed:
+            raise GameActionError("INSUFFICIENT_ITEMS", "背包中的可用材料不足", 422)
+
+    cost = rule["cost_copper"]
+    result = {"recipe_id": recipe_id, "cost_copper": cost, "consumed": []}
+    if cost:
+        result["balance_after"] = apply_currency_delta(connection, character_id, -cost, "craft.start", event_id)
+    for item_id, stack, used in selections:
+        consume_stack(connection, character_id, stack, used)
+        result["consumed"].append(_with_exact_text({"item_id": item_id, "stack_id": stack["id"], "quantity": used}))
+    output, quantity = rule["output_id"], rule["output_quantity"]
+    result["item"] = _with_exact_text(grant_inventory_item(connection, character_id, output, quantity, event_id))
+    result["message"] = f"你花费 {cost} 铜币制作了{ITEM_CATALOG[output]['name']} × {quantity}。"
+    return result
+
+
+def _earn(connection, character, activity_id, rule, event_id, random_source):
+    roll = (random_source or secrets.SystemRandom().random)()
+    if type(roll) not in (int, float) or not 0 <= roll < 1 or not math.isfinite(roll):
+        raise GameActionError("INTERNAL_ERROR", "技能检定随机源异常", 500)
+    die = 1 + int(roll * 20)
+    skill_id = rule["skill_id"]
+    bonus = json.loads(character["derived_stats_json"])["skills"][skill_id]
+    success = die + bonus >= rule["dc"]
+    reward = rule["reward_copper"] if success else 0
+    result = {
+        "activity_id": activity_id, "skill_id": skill_id, "die": die, "bonus": bonus,
+        "dc": rule["dc"], "success": success, "reward_copper": reward,
+        "message": f"{rule['name']}检定{'成功' if success else '失败'}，获得 {reward} 铜币。",
+    }
+    if reward:
+        result["balance_after"] = apply_currency_delta(connection, character["id"], reward, "income.start", event_id)
+    return result
+
+
+def execute_economy(connection: sqlite3.Connection, character, state, action, payload, event_id, random_source):
+    character_id = character["id"]
+    time_of_day = state["time_of_day"]
+    if action == "currency.exchange":
+        result = exchange_currency(connection, character_id, payload)
+    else:
+        field, definitions = CATALOGS[action]
+        validate_intent(payload, field, quantity=action == "shop.buy")
+        key = payload[field]
+        if not definitions:
+            raise GameActionError("ACTION_NOT_ALLOWED", "该功能尚未开放", 409)
+        if key not in definitions:
+            raise GameActionError("CONTENT_NOT_FOUND", "指定的内容不存在", 404)
+        rule = definitions[key]
+        if not _valid_rule(action, rule):
+            logging.getLogger(__name__).error("Invalid configuration for %s/%s", action, key)
+            raise GameActionError("INTERNAL_ERROR", "经济规则配置异常，本次未结算", 500)
+        if not _eligible(rule, character, state["current_location_id"]):
+            raise GameActionError("ACTION_NOT_ALLOWED", "当前地点、职业或等级不满足条件", 409)
+        if action == "shop.buy":
+            result = _buy(connection, character_id, key, rule, payload["quantity"], event_id)
+        elif action == "craft.start":
+            result = _craft(connection, character_id, key, rule, event_id)
+        else:
+            result = _earn(connection, character, key, rule, event_id, random_source)
+        if rule.get("advance_time"):
+            time_of_day = TIME_OF_DAY_NEXT[time_of_day]
+    connection.execute("""
+        UPDATE game_states SET state_version = state_version + 1, time_of_day = ?, updated_at = ?
+        WHERE character_id = ?
+    """, (time_of_day, utc_now(), character_id))
+    return _with_exact_text({**result, "time_of_day": time_of_day})
