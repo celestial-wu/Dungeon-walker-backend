@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory() as import_dir, patch.dict(
 ):
     import main
 from database_audit import audit_database
+from currency_service import apply_currency_delta
 from inventory_service import grant_inventory_item
 from tests import economy_fixture as fixture
 from tests.test_game_actions import valid_payload
@@ -274,6 +275,68 @@ class EquipmentEconomyTest(unittest.TestCase):
             result = self.act("craft.start", CRAFT)["result"]
         self.assertEqual(len(result["consumed"]), 2)
         self.assertEqual(len(self.state()["inventory"]), 3)
+
+    def test_craft_confirmation_rejects_changed_terms_and_can_reconfirm(self):
+        self.seed("silver-scrap", 3)
+        before = self.state()
+        recipe = self.client.get(self.url + "/economy").json["recipes"][0]
+        self.assertRegex(recipe["recipe_version"], r"^[0-9a-f]{64}$")
+        payload = {**CRAFT, "recipe_version": recipe["recipe_version"]}
+        for change in ({"ingredients": {"silver-scrap": 3}}, {"ingredients": {"old-coin": 2}},
+                       {"output_id": "old-coin"}, {"output_quantity": 2},
+                       {"cost_copper": 4}, {"advance_time": False}):
+            with self.subTest(change=change), patch.dict(catalog.CRAFT_RECIPES["potion"], change):
+                self.act("craft.start", payload, key="craft", error="CRAFT_RECIPE_CHANGED")
+        for item in ("silver-scrap", "healing-potion"):
+            with patch.dict(catalog.ITEM_CATALOG[item], name="改名后的物品"):
+                self.act("craft.start", payload, key="craft", error="CRAFT_RECIPE_CHANGED")
+        self.assertEqual(self.state(), before)
+        for table in ("game_logs", "game_action_requests"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+
+        with patch.dict(catalog.CRAFT_RECIPES["potion"], cost_copper=4):
+            updated = self.client.get(self.url + "/economy").json["recipes"][0]
+            self.assertEqual(updated["cost_copper"], 4)
+            confirmed = {**CRAFT, "recipe_version": updated["recipe_version"]}
+            receipt = self.act("craft.start", confirmed, key="craft")
+        self.assertEqual(self.act("craft.start", confirmed, key="craft"), receipt)
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (-4,)])
+        state = self.state()
+        self.assertEqual(state["currency"]["copper_total"], 121)
+        self.assertEqual(state["time_of_day"], "night")
+        self.assertEqual({s["item_id"]: s["quantity"] for s in state["inventory"]}, {
+            "test-mail": 1, "test-shield": 1, "silver-scrap": 1, "healing-potion": 1,
+        })
+
+    def test_craft_confirmation_rechecks_materials_eligibility_and_capacity(self):
+        before = self.state()
+        recipe = self.client.get(self.url + "/economy").json["recipes"][0]
+        payload = {**CRAFT, "recipe_version": recipe["recipe_version"]}
+        for forged in ({"recipe_version": None}, {"recipe_version": ""}, {"cost_copper": 0},
+                       {"ingredients": {}}, {"output_id": "old-coin"}, {"advance_time": False}):
+            self.act("craft.start", {**payload, **forged}, error="VALIDATION_FAILED")
+        with patch.dict(catalog.CRAFT_RECIPES["potion"], minimum_level=2):
+            self.act("craft.start", payload, error="ACTION_NOT_ALLOWED")
+        self.act("craft.start", payload, error="INSUFFICIENT_ITEMS")
+        self.assertEqual(self.state(), before)
+
+        self.seed("silver-scrap", 3)
+        before = self.state()
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=3):
+            self.act("craft.start", payload, error="CAPACITY_EXCEEDED")
+        self.assertEqual(self.state(), before)
+        with closing(main.connect_db()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            apply_currency_delta(connection, self.cid, -123, "test.spend", "test-spend")
+        low_balance = self.state()
+        self.act("craft.start", payload, error="INSUFFICIENT_FUNDS")
+        self.assertEqual(self.state(), low_balance)
+        self.assertEqual(low_balance["inventory"], before["inventory"])
+        self.assertEqual(low_balance["time_of_day"], before["time_of_day"])
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (-123,)])
 
     def test_insufficient_funds_and_failure_after_debit_or_consumption(self):
         before = self.state()

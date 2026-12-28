@@ -125,6 +125,16 @@ def _offer_version(offer_id, rule):
     return hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
 
 
+def _recipe_version(recipe_id, rule):
+    # Eligibility is checked separately against the character at settlement.
+    output = rule["output_id"]
+    ingredients = [(item, ITEM_CATALOG[item]["name"], count)
+                   for item, count in sorted(rule["ingredients"].items())]
+    terms = [recipe_id, ingredients, output, ITEM_CATALOG[output]["name"],
+             rule["output_quantity"], rule["cost_copper"], rule["advance_time"]]
+    return hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
+
+
 def _with_exact_text(result):
     for key, value in list(result.items()):
         if type(value) is int and abs(value) > MAX_JS_INTEGER:
@@ -148,9 +158,10 @@ def economy_catalog(connection, character, location):
             elif action == "craft.start":
                 result["recipes"].append(_with_exact_text({
                     "id": key, "name": ITEM_CATALOG[rule["output_id"]]["name"],
+                    "recipe_version": _recipe_version(key, rule),
                     "quantity": rule["output_quantity"], "cost_copper": rule["cost_copper"],
                     "ingredients": [_with_exact_text({"name": ITEM_CATALOG[item]["name"], "quantity": count})
-                                    for item, count in rule["ingredients"].items()],
+                                    for item, count in sorted(rule["ingredients"].items())],
                     "advance_time": rule["advance_time"],
                 }))
             else:
@@ -241,10 +252,10 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
         result = exchange_currency(connection, character_id, payload)
     else:
         field, definitions = CATALOGS[action]
-        # Older clients send only the offer ID and quantity. The adventure
-        # page also echoes the version it displayed, never a price or total.
-        versioned_purchase = action == "shop.buy" and "offer_version" in payload
-        fields = (field, "offer_version") if versioned_purchase else (field,)
+        # Older clients can omit the catalog version. The adventure page
+        # echoes the version it displayed and leaves settlement to the server.
+        version_field = {"shop.buy": "offer_version", "craft.start": "recipe_version"}.get(action)
+        fields = (field, version_field) if version_field in payload else (field,)
         validate_intent(payload, *fields, quantity=action == "shop.buy")
         key = payload[field]
         if not definitions:
@@ -258,10 +269,12 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
         if not _eligible(rule, character, state["current_location_id"]):
             raise GameActionError("ACTION_NOT_ALLOWED", "当前地点、职业或等级不满足条件", 409)
         if action == "shop.buy":
-            if versioned_purchase and payload["offer_version"] != _offer_version(key, rule):
+            if "offer_version" in payload and payload["offer_version"] != _offer_version(key, rule):
                 raise GameActionError("SHOP_OFFER_CHANGED", "商品或价格已变化，本次未扣款，请重新确认。", 409)
             result = _buy(connection, character_id, key, rule, payload["quantity"], event_id)
         elif action == "craft.start":
+            if "recipe_version" in payload and payload["recipe_version"] != _recipe_version(key, rule):
+                raise GameActionError("CRAFT_RECIPE_CHANGED", "配方已变化，本次未消耗材料或铜币，请重新确认。", 409)
             result = _craft(connection, character_id, key, rule, event_id)
         else:
             result = _earn(connection, character, key, rule, event_id, random_source)
