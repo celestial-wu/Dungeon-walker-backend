@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -117,6 +118,13 @@ def _unit_price(rule):
     return rule["price_copper"] - rule.get("discount_copper", 0)
 
 
+def _offer_version(offer_id, rule):
+    # Track what the buyer confirms. Stock is rechecked separately at checkout.
+    item_id = rule["item_id"]
+    terms = [offer_id, item_id, ITEM_CATALOG[item_id]["name"], _unit_price(rule)]
+    return hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
+
+
 def _with_exact_text(result):
     for key, value in list(result.items()):
         if type(value) is int and abs(value) > MAX_JS_INTEGER:
@@ -134,6 +142,7 @@ def economy_catalog(connection, character, location):
             if action == "shop.buy":
                 result["offers"].append(_with_exact_text({
                     "id": key, "name": ITEM_CATALOG[rule["item_id"]]["name"], "price_copper": _unit_price(rule),
+                    "offer_version": _offer_version(key, rule),
                     "remaining": _remaining(connection, character["id"], key, rule),
                 }))
             elif action == "craft.start":
@@ -232,7 +241,11 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
         result = exchange_currency(connection, character_id, payload)
     else:
         field, definitions = CATALOGS[action]
-        validate_intent(payload, field, quantity=action == "shop.buy")
+        # Older clients send only the offer ID and quantity. The adventure
+        # page also echoes the version it displayed, never a price or total.
+        versioned_purchase = action == "shop.buy" and "offer_version" in payload
+        fields = (field, "offer_version") if versioned_purchase else (field,)
+        validate_intent(payload, *fields, quantity=action == "shop.buy")
         key = payload[field]
         if not definitions:
             raise GameActionError("ACTION_NOT_ALLOWED", "该功能尚未开放", 409)
@@ -245,6 +258,8 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
         if not _eligible(rule, character, state["current_location_id"]):
             raise GameActionError("ACTION_NOT_ALLOWED", "当前地点、职业或等级不满足条件", 409)
         if action == "shop.buy":
+            if versioned_purchase and payload["offer_version"] != _offer_version(key, rule):
+                raise GameActionError("SHOP_OFFER_CHANGED", "商品或价格已变化，本次未扣款，请重新确认。", 409)
             result = _buy(connection, character_id, key, rule, payload["quantity"], event_id)
         elif action == "craft.start":
             result = _craft(connection, character_id, key, rule, event_id)

@@ -92,6 +92,7 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.assertEqual(self.client.get(path + "?location_id=camp").status_code, 422)
         info = self.client.get(path).json
         self.assertEqual(info["state_version"], 1)
+        self.assertRegex(info["offers"][0].pop("offer_version"), r"^[0-9a-f]{64}$")
         self.assertEqual(info["offers"], [{"id": "scrap", "name": "银质碎片", "price_copper": 5, "remaining": 3}])
         self.assertEqual(info["activities"][0]["skill"], "察觉")
         self.assertNotIn("dc", info["activities"][0])
@@ -189,6 +190,62 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.assertEqual(self.state()["version"], 3)
         self.assertEqual(self.client.delete("/api/v1/characters/" + self.cid).status_code, 204)
         self.assertFalse(self.rows("SELECT * FROM character_equipment"))
+
+    def test_shop_confirmation_requires_reconfirmation_after_price_or_item_change(self):
+        before = self.state()
+        offer = self.client.get(self.url + "/economy").json["offers"][0]
+        request = {**BUY, "offer_version": offer["offer_version"]}
+        for change in ({"price_copper": 7}, {"discount_copper": 0}, {"item_id": "old-coin"}):
+            with self.subTest(change=change), patch.dict(catalog.SHOP_OFFERS["scrap"], change):
+                response = self.client.post(self.url + "/actions", json={
+                    "action": "shop.buy", "expected_state_version": 1, "payload": request,
+                }, headers={"Idempotency-Key": "checkout", "X-CSRF-Token": self.token})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json["error"]["code"], "SHOP_OFFER_CHANGED")
+        self.assertEqual(self.state(), before)
+        for table in ("shop_purchases", "game_logs", "game_action_requests"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM inventory_grant_events"), [(2,)])
+
+        with patch.dict(catalog.SHOP_OFFERS["scrap"], price_copper=7):
+            updated = self.client.get(self.url + "/economy").json["offers"][0]
+            self.assertEqual(updated["price_copper"], 6)
+            confirmed = {**BUY, "offer_version": updated["offer_version"]}
+            receipt = self.act("shop.buy", confirmed, key="checkout")
+            self.assertEqual(receipt["result"]["cost_copper"], 12)
+            self.assertEqual(receipt["result"]["balance_after"], 113)
+        # After another price change, retry the exact purchase, not a new sale.
+        self.assertEqual(self.act("shop.buy", confirmed, key="checkout"), receipt)
+        self.assertEqual(self.rows("SELECT quantity FROM shop_purchases"), [(2,)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (-12,)])
+
+    def test_shop_confirmation_rechecks_stock_and_rejects_forged_amounts(self):
+        before = self.state()
+        offer = self.client.get(self.url + "/economy").json["offers"][0]
+        request = {**BUY, "offer_version": offer["offer_version"]}
+        for fields in ({"offer_version": None}, {"offer_version": ""}, {"price_copper": 1},
+                       {"cost_copper": 0}, {"balance_after": 999}):
+            self.act("shop.buy", {**request, **fields}, error="VALIDATION_FAILED")
+        with patch.dict(catalog.SHOP_OFFERS["scrap"], stock=1):
+            self.act("shop.buy", request, error="ACTION_NOT_ALLOWED")
+        self.assertEqual(self.state(), before)
+        with patch.dict(catalog.SHOP_OFFERS["scrap"], stock=2):
+            receipt = self.act("shop.buy", request)
+        self.assertEqual(receipt["result"]["balance_after"], 115)
+        self.assertEqual(self.state()["inventory"][-1]["quantity"], 2)
+
+    def test_shop_confirmation_large_total_is_exact(self):
+        price = 2**53 + 1
+        catalog.INITIAL_ASSETS["copper"] = 3 * price
+        catalog.SHOP_OFFERS["scrap"].update(price_copper=price, discount_copper=0)
+        self.state()
+        offer = self.client.get(self.url + "/economy").json["offers"][0]
+        self.assertEqual(offer["price_copper_text"], str(price))
+        payload = {**BUY, "offer_version": offer["offer_version"]}
+        result = self.act("shop.buy", payload)["result"]
+        self.assertEqual(result["cost_copper_text"], str(2 * price))
+        self.assertEqual(result["balance_after_text"], str(price))
 
     def test_purchase_crafting_replay_and_ledger_reconciliation(self):
         self.state()

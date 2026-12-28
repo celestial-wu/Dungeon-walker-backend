@@ -578,9 +578,10 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - [x] 银行存取复用容器堆叠，支持地点和堆叠容量配置、同质堆叠合并、状态版本、日志和幂等重放。正式银行地点、重量和容量规则待确认。
 - [x] 冒险页“银行”按需读取银行和分页背包，支持按数量或整组存取、刷新和失败重试。两个容器版本一致后才显示可操作列表，版本冲突时重新同步，不自动重发存取动作。
 - [x] **护甲和盾牌的穿戴与卸下**。背包支持 `equipment.equip` 和 `equipment.unequip`。服务端校验角色归属、槽位和训练，重算护甲等级，保留当前与临时生命值。升级后装备继续生效。已装备的一件不能丢弃、存入银行、使用或用于制作。
+- [x] **商店购买确认**。店铺显示单价、数量、合计和预计余额，余额不足时提示差额。商品或成交单价变化后拒绝旧确认，刷新目录并等待玩家重新确认。结算时再次校验库存、限购、背包容量与余额。
 - [ ] 物品来源、初始资产、银行访问地点和正式物品目录待确认，暂不从旧浏览器演示数据导入。
 
-#### 本次验证 · 装备穿戴和卸下
+#### 装备穿戴和卸下
 
 2026-12-28 已通过逻辑测试，等待用户验证。迁移 `008_equipment_and_economy` 新增装备、购买记录和钱包面额表。已在临时库验证从 007 升级和重复初始化，未操作实际存档。
 
@@ -601,7 +602,31 @@ INITIAL_ASSETS["items"] = fixture.INITIAL_ASSETS["items"]
 
 在背包依次穿戴测试链甲和盾牌，护甲等级应从 12 变为 17，再变为 19。刷新后装备仍在。全部卸下后护甲等级回到 12。穿脱本身不会恢复生命值。
 
-全量 `python -B -m unittest discover -s tests -v` 通过 153 项。离线页面已通过模拟点击检查，未启动网络服务。此前已写入的商店、收入、制作和兑换逻辑另待逐项验收，正式规则默认关闭。
+全量 `python -B -m unittest discover -s tests -v` 通过 153 项。离线页面已通过模拟点击检查，未启动网络服务。
+
+#### 本次验证 · 商店购买确认
+
+2026-12-28 逻辑测试通过，等待用户验证。本次无需数据库迁移。正式商品仍默认关闭，收入、制作和兑换另待逐项验收。
+
+`GET /api/v1/game/<character_id>/economy` 在每个商品上返回 `offer_version`，对应商品 ID、物品 ID、名称和折后单价。冒险页向 `shop.buy` 提交 `offer_id`、`quantity` 和 `offer_version`。服务端自行定价，版本不符返回 409 `SHOP_OFFER_CHANGED`，不扣款、不发货。旧客户端仍可只传商品 ID 和数量，按结算时的服务端价格成交。
+
+在后端目录可单独验证改价、换货、库存变化、重复提交和大额整数精度。
+
+```powershell
+.\venv\Scripts\python.exe -B -m unittest tests.test_equipment_economy -k shop_confirmation -v
+```
+
+页面验证可在独立测试库的 `game_catalog.py` 末尾临时加入以下配置，验证后移除。
+
+```python
+from tests import economy_fixture as fixture
+SHOP_OFFERS.update(fixture.SHOP_OFFERS)
+INITIAL_ASSETS["copper"] = fixture.INITIAL_ASSETS["copper"]
+```
+
+用尚未初始化冒险状态的角色进入营地店铺。初始余额为 125 铜币，选择 2 件银质碎片，确认框应显示单价 5、合计 10、预计剩余 115 铜币。取消后余额不变。确认后背包增加 2 件，余额为 115 铜币，还可买 1 件。
+
+全量 `python -B -m unittest discover -s tests -v` 通过 156 项。离线页面模拟了取消、确认前改价、拒绝旧确认、刷新目录及按新价购买，未启动服务。
 
 验收：
 
