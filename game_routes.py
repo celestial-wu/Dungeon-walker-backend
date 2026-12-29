@@ -11,7 +11,7 @@ try:
     from .auth import login_required
     from .csrf import csrf_is_valid, csrf_token
     from .currency_service import CurrencyError, coin_counts, ensure_wallet
-    from .economy_service import economy_catalog
+    from .economy_service import economy_catalog, initial_asset_receipt
     from .equipment_service import load_equipment
     from .inventory_service import InventoryError
     from .db import connect_db
@@ -25,7 +25,7 @@ except ImportError:
     from auth import login_required
     from csrf import csrf_is_valid, csrf_token
     from currency_service import CurrencyError, coin_counts, ensure_wallet
-    from economy_service import economy_catalog
+    from economy_service import economy_catalog, initial_asset_receipt
     from equipment_service import load_equipment
     from inventory_service import InventoryError
     from db import connect_db
@@ -195,11 +195,13 @@ def get_inventory(character_id: str):
             after = (anchor["slot_index"], stack_id)
         rows = load_inventory_stacks(connection, character_id, after=after, limit=limit + 1)
         denominations = coin_counts(connection, character_id, summary["copper_total"])
+        initial_assets = initial_asset_receipt(connection, character_id) if after is None else None
 
     has_more = len(rows) > limit
     return jsonify({
         "state_version": version,
         "currency": serialize_currency(summary["copper_total"], denominations),
+        **({"initial_assets": initial_assets} if initial_assets else {}),
         "total_stacks": summary["total_stacks"],
         "inventory": [serialize_inventory_stack(row) for row in rows[:limit]],
         "has_more": has_more,

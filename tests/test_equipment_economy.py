@@ -124,7 +124,113 @@ class EquipmentEconomyTest(unittest.TestCase):
             self.assertEqual(response.json["error"]["code"], "CAPACITY_EXCEEDED")
         for table in ("game_states", "character_wallets", "inventory_stacks", "inventory_grant_events", "currency_ledger"):
             self.assertEqual(self.rows(f"SELECT * FROM {table}"), [])
+        self.assertNotIn("initial_assets", self.client.get(self.url + "/inventory").json)
         self.assertEqual(len(self.state()["inventory"]), 2)
+        self.assertEqual(len(self.client.get(self.url + "/inventory").json["initial_assets"]["items"]), 2)
+
+    def test_initial_assets_receipt_is_read_only_owner_only_and_first_page_only(self):
+        path = self.url + "/inventory"
+        self.assertNotIn("initial_assets", self.client.get(path).json)
+        for table in ("game_states", "character_wallets", "inventory_grant_events", "currency_ledger"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+        self.state()
+        other = main.app.test_client()
+        self.assertEqual(other.get(path).status_code, 401)
+        other.post("/api/v1/auth/register", json={"username": "visitor", "password": "test-pass"})
+        self.assertEqual(other.get(path).status_code, 404)
+        page = self.client.get(path + "?limit=1").json
+        self.assertEqual(page["initial_assets"], {"copper": 125, "items": [
+            {"item_id": "test-mail", "name": "测试链甲", "quantity": 1},
+            {"item_id": "test-shield", "name": "测试盾牌", "quantity": 1},
+        ]})
+        self.assertTrue(page["has_more"])
+        more = self.client.get(path, query_string={"after": page["next_cursor"]}).json
+        self.assertNotIn("initial_assets", more)
+        self.assertEqual(self.client.get(path + "?limit=1").json, page)
+        self.assertEqual(self.state()["version"], 1)
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+
+    def test_initial_assets_receipt_survives_merge_spending_removal_and_catalog_changes(self):
+        catalog.INITIAL_ASSETS["items"] = {"silver-scrap": 2}
+        self.seed("silver-scrap", 3)
+        first = self.state()
+        self.assertEqual(first["inventory"][0]["quantity"], 5)
+        self.act("shop.buy", BUY)
+        self.act("inventory.drop", {"stack_id": first["inventory"][0]["id"], "quantity": 7}, 2)
+        catalog.INITIAL_ASSETS.clear()
+        page = self.client.get(self.url + "/inventory").json
+        self.assertEqual(page["inventory"], [])
+        self.assertEqual(page["currency"]["copper_total"], 115)
+        self.assertEqual(page["initial_assets"], {"copper": 125, "items": [
+            {"item_id": "silver-scrap", "name": "银质碎片", "quantity": 2},
+        ]})
+        with patch.dict(catalog.ITEM_CATALOG, clear=True):
+            item = self.client.get(self.url + "/inventory").json["initial_assets"]["items"][0]
+            self.assertEqual(item, {"item_id": "silver-scrap", "name": "silver-scrap", "quantity": 2})
+
+    def test_initial_assets_disabled_never_retroactive_or_confused_with_other_grants(self):
+        with patch.dict(catalog.INITIAL_ASSETS, clear=True):
+            self.state()
+        with closing(main.connect_db()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            apply_currency_delta(conn, self.cid, 42, "other", "seed")
+            grant_inventory_item(conn, self.cid, "trail-ration", 1, f"initial:{self.cid}:1:other")
+        self.assertEqual(self.state()["currency"]["copper_total"], 42)
+        self.assertNotIn("initial_assets", self.client.get(self.url + "/inventory").json)
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM inventory_grant_events"), [(1,)])
+
+    def test_initial_assets_exact_copper_only_and_items_only_are_character_specific(self):
+        amount = 2**63 - 1
+        with patch.dict(catalog.INITIAL_ASSETS, copper=amount, clear=True):
+            self.state()
+        second = self.client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        url = "/api/v1/game/" + second["id"]
+        with patch.dict(catalog.INITIAL_ASSETS, items={"trail-ration": amount}, clear=True):
+            self.assertEqual(self.client.get(url + "/state").status_code, 200)
+        self.assertEqual(self.client.get(self.url + "/inventory").json["initial_assets"],
+                         {"copper": amount, "copper_text": str(amount), "items": []})
+        self.assertEqual(self.client.get(url + "/inventory").json["initial_assets"], {"copper": 0, "items": [
+            {"item_id": "trail-ration", "name": "旅途口粮", "quantity": amount, "quantity_text": str(amount)},
+        ]})
+
+    def test_initial_assets_invalid_config_and_failed_first_action_allow_clean_retry(self):
+        for value in ([], {"copper": True}, {"copper": -1}, {"copper": 2**63}, {"items": {"unknown": 1}},
+                      {"items": {"trail-ration": 0}}, {"gold": 1}):
+            with self.subTest(value=value), patch("economy_service.INITIAL_ASSETS", value):
+                response = self.client.get(self.url + "/state")
+                self.assertEqual(response.status_code, 500)
+                self.assertEqual(response.json["error"]["code"], "INTERNAL_ERROR")
+        body = {"action": "shop.buy", "expected_state_version": 1, "payload": {**BUY, "quantity": 99}}
+        with closing(main.connect_db()) as conn, self.assertRaises(game_service.GameActionError):
+            game_service.execute_action(conn, self.cid, self.character["owner_id"], body, "first")
+        for table in ("game_states", "character_wallets", "inventory_stacks", "inventory_grant_events",
+                      "currency_ledger", "game_logs", "game_action_requests"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+        self.assertEqual(self.state()["currency"]["copper_total"], 125)
+
+    def test_initial_assets_concurrent_first_read_and_action_grant_once(self):
+        gate = threading.Barrier(2)
+        body = {"action": "shop.buy", "expected_state_version": 1, "payload": BUY}
+
+        def purchase():
+            with closing(main.connect_db()) as connection:
+                gate.wait(timeout=5)
+                return game_service.execute_action(connection, self.cid, self.character["owner_id"], body, "first")
+
+        with ThreadPoolExecutor(1) as pool:
+            action = pool.submit(purchase)
+            gate.wait(timeout=5)
+            self.assertIn(self.state()["currency"]["copper_total"], (125, 115))
+            self.assertEqual(action.result(), self.act("shop.buy", BUY, key="first"))
+        page = self.client.get(self.url + "/inventory").json
+        self.assertEqual(page["state_version"], 2)
+        self.assertEqual(page["currency"]["copper_total"], 115)
+        self.assertEqual(page["initial_assets"]["copper"], 125)
+        self.assertEqual(len(page["initial_assets"]["items"]), 2)
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (-10,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM inventory_grant_events"), [(3,)])
+        with closing(main.connect_db()) as connection:
+            self.assertTrue(audit_database(connection)["ok"])
 
     def test_equipment_training_current_hp_level_up_and_removal(self):
         armor, shield = self.state()["inventory"]

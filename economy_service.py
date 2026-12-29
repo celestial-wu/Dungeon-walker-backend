@@ -53,19 +53,51 @@ def _valid_items(items):
     )
 
 
+def _initial_event_id(character_id):
+    return f"initial:{character_id}"
+
+
 def grant_initial_assets(connection, character_id):
     """Called only when the first authoritative game state is inserted."""
-    if not INITIAL_ASSETS:
-        return
     if (not isinstance(INITIAL_ASSETS, dict) or set(INITIAL_ASSETS) - {"copper", "items"}
             or not _valid_amount(INITIAL_ASSETS.get("copper", 0), 0)
             or not _valid_items(INITIAL_ASSETS.get("items", {}))):
         raise GameActionError("INTERNAL_ERROR", "初始资产配置异常", 500)
-    event = f"initial:{character_id}"
+    event = _initial_event_id(character_id)
     if INITIAL_ASSETS.get("copper"):
         apply_currency_delta(connection, character_id, INITIAL_ASSETS["copper"], "initial.assets", event)
     for index, (item_id, count) in enumerate(sorted(INITIAL_ASSETS.get("items", {}).items())):
         grant_inventory_item(connection, character_id, item_id, count, f"{event}:{index}")
+
+
+def initial_asset_receipt(connection, character_id):
+    """Reconstruct the original grants, independent of current holdings and rules."""
+    event = _initial_event_id(character_id)
+    credit = connection.execute("""
+        SELECT delta_copper FROM currency_ledger
+        WHERE character_id = ? AND action_event_id = ? AND reason_code = 'initial.assets'
+    """, (character_id, event)).fetchone()
+    prefix = event + ":"
+    # The prefix already contains the character UUID. Favor its primary-key
+    # range over scanning every grant this character has ever received.
+    rows = connection.execute("""
+        SELECT action_event_id, item_id, quantity FROM inventory_grant_events
+        WHERE action_event_id GLOB ? AND likely(character_id = ?)
+        ORDER BY item_id
+    """, (prefix + "[0-9]*", character_id))
+    items = []
+    for row in rows:
+        # Only the numbered grants issued by grant_initial_assets belong here.
+        if not row["action_event_id"].removeprefix(prefix).isdecimal():
+            continue
+        item_id = row["item_id"]
+        items.append(_with_exact_text({
+            "item_id": item_id, "name": ITEM_CATALOG.get(item_id, {}).get("name", item_id),
+            "quantity": row["quantity"],
+        }))
+    if not credit and not items:
+        return None
+    return _with_exact_text({"copper": credit["delta_copper"] if credit else 0, "items": items})
 
 
 def _valid_rule(action, rule):
