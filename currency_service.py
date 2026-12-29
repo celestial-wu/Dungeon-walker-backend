@@ -158,8 +158,14 @@ def exchange_rates() -> dict:
     return {}
 
 
-def coin_counts(connection, character_id: str, total: int) -> dict:
-    rates = exchange_rates()
+def exchange_version(rates: dict) -> str:
+    # Both denominations are public. Copper is always the base unit.
+    return f"{rates['gold']}:{rates['silver']}"
+
+
+def coin_counts(connection, character_id: str, total: int, *, rates=None) -> dict:
+    if rates is None:
+        rates = exchange_rates()
     if not rates:
         return {}
     row = connection.execute("""
@@ -178,10 +184,15 @@ def coin_counts(connection, character_id: str, total: int) -> dict:
 
 
 def exchange_currency(connection, character_id: str, payload: dict) -> dict:
-    validate_intent(payload, "from_unit", "to_unit", quantity=True)
+    fields = ("from_unit", "to_unit")
+    if "exchange_version" in payload:
+        fields += ("exchange_version",)
+    validate_intent(payload, *fields, quantity=True)
     rates = exchange_rates()
     if not rates:
         raise GameActionError("ACTION_NOT_ALLOWED", "暂未开放货币兑换", 409)
+    if "exchange_version" in payload and payload["exchange_version"] != exchange_version(rates):
+        raise GameActionError("EXCHANGE_RATES_CHANGED", "汇率已变化，本次未兑换，请重新确认。", 409)
     source, target, quantity = payload["from_unit"], payload["to_unit"], payload["quantity"]
     if source not in rates or target not in rates or source == target:
         raise GameActionError("VALIDATION_FAILED", "请选择两种不同的有效币种", 422)
@@ -189,7 +200,7 @@ def exchange_currency(connection, character_id: str, payload: dict) -> dict:
     if remainder:
         raise GameActionError("VALIDATION_FAILED", "兑换金额不能整除目标面额", 422)
     total = ensure_wallet(connection, character_id)
-    coins = coin_counts(connection, character_id, total)
+    coins = coin_counts(connection, character_id, total, rates=rates)
     if coins[source] < quantity:
         raise GameActionError("INSUFFICIENT_FUNDS", "来源币种数量不足", 422)
     coins[source] -= quantity

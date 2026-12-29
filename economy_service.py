@@ -11,7 +11,9 @@ import sqlite3
 
 try:
     from .config import CATALOG
-    from .currency_service import MAX_SQLITE_INTEGER, apply_currency_delta, exchange_currency, exchange_rates
+    from .currency_service import (
+        MAX_SQLITE_INTEGER, apply_currency_delta, coin_counts, exchange_currency, exchange_rates, exchange_version,
+    )
     from .db import utc_now
     from .game_catalog import (
         CRAFT_RECIPES, INCOME_ACTIVITIES, INITIAL_ASSETS, ITEM_CATALOG, SHOP_OFFERS,
@@ -21,7 +23,9 @@ try:
     from .inventory_service import consume_stack, grant_inventory_item
 except ImportError:
     from config import CATALOG
-    from currency_service import MAX_SQLITE_INTEGER, apply_currency_delta, exchange_currency, exchange_rates
+    from currency_service import (
+        MAX_SQLITE_INTEGER, apply_currency_delta, coin_counts, exchange_currency, exchange_rates, exchange_version,
+    )
     from db import utc_now
     from game_catalog import (
         CRAFT_RECIPES, INCOME_ACTIVITIES, INITIAL_ASSETS, ITEM_CATALOG, SHOP_OFFERS,
@@ -162,7 +166,18 @@ def _with_exact_text(result):
 
 def economy_catalog(connection, character, location):
     """Expose only available choices, never the internal rule dictionaries."""
-    result = {"offers": [], "recipes": [], "activities": [], "rates": exchange_rates()}
+    rates = exchange_rates()
+    result = {"offers": [], "recipes": [], "activities": [], "rates": rates}
+    if rates:
+        # A rate change can alter the split without changing the character version.
+        # Read the coins under the quoted rates without initializing a wallet.
+        wallet = connection.execute(
+            "SELECT copper_total FROM character_wallets WHERE character_id = ?", (character["id"],)
+        ).fetchone()
+        total = wallet["copper_total"] if wallet else 0
+        coins = coin_counts(connection, character["id"], total, rates=rates)
+        result["exchange_version"] = exchange_version(rates)
+        result["exchange_wallet"] = _with_exact_text({"copper_total": total, **coins})
     skills = _skill_bonuses(character) if INCOME_ACTIVITIES else {}
     for action, (_, _, definitions) in CATALOGS.items():
         for key, rule in definitions.items():

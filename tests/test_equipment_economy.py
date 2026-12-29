@@ -532,6 +532,141 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.assertEqual(source.call_count, 3)
         self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (8,), (8,)])
 
+    def exchange_catalog(self):
+        response = self.client.get(self.url + "/economy")
+        self.assertEqual(response.status_code, 200, response.json)
+        return response.json
+
+    def test_exchange_confirmation_all_pairs_preserve_total_and_time(self):
+        catalog_view = self.exchange_catalog()
+        self.assertEqual(catalog_view["rates"], {"gold": 100, "silver": 10, "copper": 1})
+        self.assertFalse(self.rows("SELECT * FROM character_wallets"))
+        self.assertFalse(self.rows("SELECT * FROM game_states"))
+        before = self.state()
+        cases = [
+            ("gold", "silver", 1, 10, (0, 12, 5)),
+            ("silver", "copper", 12, 120, (0, 0, 125)),
+            ("copper", "gold", 100, 1, (1, 0, 25)),
+            ("gold", "copper", 1, 100, (0, 0, 125)),
+            ("copper", "silver", 120, 12, (0, 12, 5)),
+            ("silver", "gold", 10, 1, (1, 2, 5)),
+        ]
+        for version, (source, target, count, received, split) in enumerate(cases, 1):
+            with self.subTest(source=source, target=target):
+                view = self.exchange_catalog()
+                self.assertEqual(view["exchange_wallet"], self.state()["currency"])
+                self.assertEqual(view["state_version"], version)
+                payload = {"from_unit": source, "to_unit": target, "quantity": count,
+                           "exchange_version": view["exchange_version"]}
+                receipt = self.act("currency.exchange", payload, version)
+                self.assertEqual(receipt["result"]["received"], received)
+                self.assertEqual(receipt["result"]["balance_after"], 125)
+                self.assertEqual(self.act("currency.exchange", payload, version), receipt)
+                state = self.state()
+                self.assertEqual(state["time_of_day"], before["time_of_day"])
+                self.assertEqual(state["currency"], dict(gold=split[0], silver=split[1], copper=split[2], copper_total=125))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(len(cases),)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+        with closing(main.connect_db()) as connection:
+            self.assertTrue(audit_database(connection)["ok"])
+
+    def test_exchange_confirmation_changed_rates_require_new_confirmation(self):
+        before = self.state()
+        payload = {**EXCHANGE, "exchange_version": self.exchange_catalog()["exchange_version"]}
+        for change in ({"gold": 120}, {"silver": 5}):
+            with self.subTest(change=change), patch.dict(catalog.EXCHANGE_RATES, change):
+                response = self.client.post(self.url + "/actions", json={
+                    "action": "currency.exchange", "expected_state_version": 1, "payload": payload,
+                }, headers={"Idempotency-Key": "swap", "X-CSRF-Token": self.token})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json["error"]["code"], "EXCHANGE_RATES_CHANGED")
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.rows("SELECT * FROM wallet_denominations"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        with patch.dict(catalog.EXCHANGE_RATES, silver=5):
+            updated = self.exchange_catalog()
+            self.assertEqual(updated["state_version"], 1)
+            self.assertEqual(updated["exchange_wallet"], dict(gold=1, silver=5, copper=0, copper_total=125))
+            confirmed = {**EXCHANGE, "exchange_version": updated["exchange_version"]}
+            receipt = self.act("currency.exchange", confirmed, key="swap")
+            self.assertEqual(receipt["result"]["received"], 20)
+            self.assertEqual(self.exchange_catalog()["exchange_wallet"], dict(gold=0, silver=25, copper=0, copper_total=125))
+        # A lost response must still replay the original settlement after a rate change.
+        self.assertEqual(self.act("currency.exchange", confirmed, key="swap"), receipt)
+        self.act("currency.exchange", payload, key="swap", error="IDEMPOTENCY_KEY_REUSED")
+        self.assertEqual(self.rows("SELECT gold, silver, silver_copper FROM wallet_denominations"), [(0, 25, 5)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(1,)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+
+    def test_exchange_confirmation_invalid_intent_disabled_rules_and_rollback(self):
+        before = self.state()
+        payload = {**EXCHANGE, "exchange_version": self.exchange_catalog()["exchange_version"]}
+        for fields in ({"exchange_version": None}, {"exchange_version": ""}, {"exchange_version": 1},
+                       {"received": 99}, {"rates": {}}, {"balance_after": 1}, {"from_unit": "platinum"},
+                       {"quantity": True}, {"quantity": 0}, {"quantity": 1.5}, {"quantity": 2**63},
+                       {"from_unit": "silver"}, {"from_unit": "copper", "quantity": 5}):
+            with self.subTest(fields=fields):
+                self.act("currency.exchange", {**payload, **fields}, error="VALIDATION_FAILED")
+        self.act("currency.exchange", {**payload, "quantity": 2}, error="INSUFFICIENT_FUNDS")
+        for rates in ({}, {"gold": 100, "silver": 3}, {"gold": 100, "silver": True}):
+            with self.subTest(rates=rates), patch.dict(catalog.EXCHANGE_RATES, rates, clear=True):
+                view = self.exchange_catalog()
+                self.assertEqual(view["rates"], {})
+                self.assertNotIn("exchange_version", view)
+                self.assertNotIn("exchange_wallet", view)
+                self.assertTrue(view["offers"])
+                self.act("currency.exchange", payload, error="ACTION_NOT_ALLOWED")
+        with patch.object(game_service, "_write_action_log", side_effect=RuntimeError("test rollback")):
+            with self.assertRaises(RuntimeError):
+                self.act("currency.exchange", payload)
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.rows("SELECT * FROM wallet_denominations"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertEqual(self.act("currency.exchange", payload)["result"]["received"], 10)
+
+    def test_exchange_confirmation_concurrent_submissions_settle_once(self):
+        self.state()
+        payload = {**EXCHANGE, "exchange_version": self.exchange_catalog()["exchange_version"]}
+        body = {"action": "currency.exchange", "payload": payload, "expected_state_version": 1}
+        gate = threading.Barrier(2)
+
+        def attempt(key):
+            with closing(main.connect_db()) as connection:
+                gate.wait(timeout=5)
+                try:
+                    receipt = game_service.execute_action(connection, self.cid, self.character["owner_id"], body, key)
+                    return receipt["result"]["received"]
+                except game_service.GameActionError as error:
+                    return error.code
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(attempt, ("first", "second")))
+        self.assertCountEqual(results, [10, "STATE_VERSION_CONFLICT"])
+        self.assertEqual(self.state()["currency"], dict(gold=0, silver=12, copper=5, copper_total=125))
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(1,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_action_requests"), [(1,)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+
+    def test_exchange_confirmation_large_amount_round_trip(self):
+        total = 2**63 - 1
+        catalog.INITIAL_ASSETS["copper"] = total
+        before = self.state()["currency"]
+        view = self.exchange_catalog()
+        self.assertEqual(view["exchange_wallet"], before)
+        self.assertEqual(before["gold_text"], str(total // 100))
+        payload = {**EXCHANGE, "to_unit": "copper", "quantity": total // 100, "exchange_version": view["exchange_version"]}
+        result = self.act("currency.exchange", payload)["result"]
+        self.assertEqual(result["quantity_text"], str(total // 100))
+        self.assertEqual(result["received_text"], str(total - 7))
+        self.assertEqual(result["balance_after_text"], str(total))
+        self.assertEqual(self.exchange_catalog()["exchange_wallet"]["copper_text"], str(total))
+        reverse = {**payload, "from_unit": "copper", "to_unit": "gold", "quantity": total - 7}
+        self.act("currency.exchange", reverse, 2)
+        self.assertEqual(self.state()["currency"], before)
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(total,)])
+
     def test_exact_exchange_preserves_total_and_can_make_change(self):
         self.state()
         first = self.act("currency.exchange", EXCHANGE)
