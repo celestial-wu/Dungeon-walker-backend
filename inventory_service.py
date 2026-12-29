@@ -50,14 +50,60 @@ def _canonical_metadata(metadata: dict) -> str:
         raise InventoryError("VALIDATION_FAILED", "物品 metadata 必须是有效 JSON", 422) from error
 
 
-def check_capacity(connection, character_id, container_id, item_id, quantity, *, new_stack):
-    """Check incoming items before either a grant or a container transfer."""
+def _capacity_limits(container_id):
     rules = BANK_RULES if container_id == "bank" else INVENTORY_RULES
+    if not isinstance(rules, dict):
+        raise InventoryError("INTERNAL_ERROR", "容器容量配置异常", 500)
     limit = rules.get("max_stacks")
     weight_limit = rules.get("max_weight")
     if any(value is not None and (type(value) is not int or value < 1)
            for value in (limit, weight_limit)):
         raise InventoryError("INTERNAL_ERROR", "容器容量配置异常", 500)
+    return limit, weight_limit
+
+
+def _unit_weight(item_id):
+    value = ITEM_WEIGHTS.get(item_id) if isinstance(ITEM_WEIGHTS, dict) else None
+    if type(value) is not int or value < 0:
+        raise InventoryError("INTERNAL_ERROR", "物品重量配置异常", 500)
+    return value
+
+
+def _container_weight(connection, character_id, container_id, rows=None):
+    if rows is None:
+        rows = connection.execute(
+            "SELECT item_id, quantity FROM inventory_stacks WHERE character_id = ? AND container_id = ?",
+            (character_id, container_id),
+        )
+    # Python integers keep the sum exact even above SQLite's integer range.
+    return sum(_unit_weight(row["item_id"]) * row["quantity"] for row in rows)
+
+
+def capacity_summary(connection, character_id, container_id, *, all_rows=None):
+    """Report configured limits using the complete container in the current read transaction."""
+    try:
+        limit, weight_limit = _capacity_limits(container_id)
+    except InventoryError:
+        return {"unavailable": True}
+    result = {}
+    if limit is not None:
+        result["max_stacks"] = limit
+    if weight_limit is not None:
+        result["max_weight"] = weight_limit
+        try:
+            result["weight"] = _container_weight(connection, character_id, container_id, all_rows)
+        except InventoryError:
+            # Keep old items readable and removable if their weight is missing.
+            result["weight"] = None
+    for key, value in list(result.items()):
+        if value is not None and value > 2**53 - 1:
+            result[key + "_text"] = str(value)
+    return result
+
+
+def check_capacity(connection, character_id, container_id, item_id, quantity, *, new_stack):
+    """Check incoming items before either a grant or a container transfer."""
+    limit, weight_limit = _capacity_limits(container_id)
     if new_stack and limit is not None:
         count = connection.execute(
             "SELECT COUNT(*) FROM inventory_stacks WHERE character_id = ? AND container_id = ?",
@@ -67,18 +113,8 @@ def check_capacity(connection, character_id, container_id, item_id, quantity, *,
             raise InventoryError("CAPACITY_EXCEEDED", "银行容量不足" if container_id == "bank" else "背包容量不足", 422)
 
     if weight_limit is not None:
-        def weight(key):
-            value = ITEM_WEIGHTS.get(key)
-            if type(value) is not int or value < 0:
-                raise InventoryError("INTERNAL_ERROR", "物品重量配置异常", 500)
-            return value
-
-        rows = connection.execute(
-            "SELECT item_id, quantity FROM inventory_stacks WHERE character_id = ? AND container_id = ?",
-            (character_id, container_id),
-        )
-        total = sum(weight(row["item_id"]) * row["quantity"] for row in rows)
-        if total + weight(item_id) * quantity > weight_limit:
+        total = _container_weight(connection, character_id, container_id)
+        if total + _unit_weight(item_id) * quantity > weight_limit:
             raise InventoryError("CAPACITY_EXCEEDED", "超出容器负重上限", 422)
 
 

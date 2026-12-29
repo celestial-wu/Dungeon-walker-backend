@@ -831,6 +831,110 @@ class EquipmentEconomyTest(unittest.TestCase):
         for name, payload in (("shop.buy", BUY), ("income.start", EARN), ("craft.start", CRAFT)):
             self.act(name, payload, 2, error="ACTION_NOT_ALLOWED")
 
+    def test_capacity_summary_read_only_optional_limits_and_ownership(self):
+        path = self.url + "/inventory"
+        self.assertNotIn("capacity", self.client.get(path).json)
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=3):
+            self.assertEqual(self.client.get(path).json["capacity"], {"max_stacks": 3})
+        with patch.dict(catalog.INVENTORY_RULES, max_weight=10):
+            self.assertEqual(self.client.get(path).json["capacity"], {"weight": 0, "max_weight": 10})
+        self.assertEqual(self.client.get(self.url + "/bank").json["capacity"], {"max_stacks": 5})
+        other = main.app.test_client()
+        other.post("/api/v1/auth/register", json={"username": "visitor", "password": "test-pass"})
+        for resource in (path, self.url + "/bank"):
+            self.assertEqual(other.get(resource).status_code, 404)
+        with patch.dict(catalog.BANK_RULES, access_location_ids={"river"}):
+            self.assertEqual(self.client.get(self.url + "/bank").status_code, 409)
+        for table in ("game_states", "character_wallets", "inventory_stacks", "game_logs"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+
+    @patch.dict(catalog.INVENTORY_RULES, max_stacks=5, max_weight=20)
+    @patch.dict(catalog.ITEM_WEIGHTS, {"test-mail": 4, "test-shield": 1, "silver-scrap": 2, "trail-ration": 0})
+    def test_capacity_summary_counts_unloaded_stacks_and_equipment_once(self):
+        armor = self.state()["inventory"][0]
+        self.act("equipment.equip", {"slot_id": "armor", "stack_id": armor["id"]})
+        self.seed("silver-scrap", 2, {"batch": 1})
+        self.seed("silver-scrap", 3, {"batch": 2})
+        self.seed("trail-ration", 50)
+        path = self.url + "/inventory"
+        first = self.client.get(path + "?limit=1").json
+        self.assertEqual(len(first["inventory"]), 1)
+        self.assertEqual(first["total_stacks"], 5)
+        self.assertEqual(first["capacity"], {"max_stacks": 5, "weight": 15, "max_weight": 20})
+        self.assertEqual(first["capacity"], self.client.get(path).json["capacity"])
+        more = self.client.get(path, query_string={"after": first["next_cursor"]}).json
+        self.assertNotIn("capacity", more)
+        self.assertEqual(more["state_version"], first["state_version"])
+
+    @patch.dict(catalog.INVENTORY_RULES, max_stacks=2, max_weight=8)
+    @patch.dict(catalog.ITEM_WEIGHTS, {"silver-scrap": 2, "trail-ration": 2})
+    def test_capacity_summary_tracks_transfers_merges_and_rejected_actions(self):
+        catalog.INITIAL_ASSETS["items"] = {"silver-scrap": 3, "trail-ration": 1}
+        catalog.BANK_RULES.update(max_stacks=1, max_weight=4)
+        scrap, ration = self.state()["inventory"]
+        deposit = {"stack_id": scrap["id"], "quantity": 1}
+
+        def usage():
+            result = []
+            for container in ("inventory", "bank"):
+                page = self.client.get(self.url + "/" + container).json
+                result.append((page["total_stacks"], page["capacity"]["weight"], page["state_version"]))
+            return result
+
+        self.assertEqual(usage(), [(2, 8, 1), (0, 0, 1)])
+        receipt = self.act("bank.deposit", deposit)
+        self.assertEqual(self.act("bank.deposit", deposit), receipt)
+        self.assertEqual(usage(), [(2, 6, 2), (1, 2, 2)])
+        self.act("bank.deposit", {"stack_id": ration["id"], "quantity": 1}, 2, error="CAPACITY_EXCEEDED")
+        self.act("bank.deposit", deposit, 2)
+        self.assertEqual(usage(), [(2, 4, 3), (1, 4, 3)])
+        self.act("bank.deposit", deposit, 3, error="CAPACITY_EXCEEDED")
+        self.act("bank.deposit", {**deposit, "weight": 0}, 3, error="VALIDATION_FAILED")
+        bank_stack = self.client.get(self.url + "/bank").json["bank"][0]
+        withdraw = {"stack_id": bank_stack["id"], "quantity": 2}
+        with patch.dict(catalog.INVENTORY_RULES, max_weight=7):
+            self.act("bank.withdraw", withdraw, 3, error="CAPACITY_EXCEEDED")
+        self.assertEqual(usage(), [(2, 4, 3), (1, 4, 3)])
+        self.act("bank.withdraw", withdraw, 3)
+        self.assertEqual(usage(), [(2, 8, 4), (0, 0, 4)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(3,)])
+
+    def test_capacity_summary_missing_weights_do_not_hide_items_or_allow_credits(self):
+        catalog.INITIAL_ASSETS["items"] = {"trail-ration": 1}
+        first = self.state()
+        path = self.url + "/inventory"
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=0):
+            self.assertEqual(self.client.get(path).json["capacity"], {"unavailable": True})
+            self.act("shop.buy", BUY, error="INTERNAL_ERROR")
+        with patch.dict(catalog.INVENTORY_RULES, max_weight=10), patch.dict(catalog.ITEM_WEIGHTS, {"silver-scrap": 2}):
+            for invalid in (None, -1, True, "2"):
+                with self.subTest(invalid=invalid), patch.dict(catalog.ITEM_WEIGHTS, {"trail-ration": invalid}):
+                    page = self.client.get(path).json
+                    self.assertEqual(page["capacity"], {"max_weight": 10, "weight": None})
+                    self.assertEqual(page["inventory"], first["inventory"])
+                    self.act("shop.buy", BUY, error="INTERNAL_ERROR")
+            self.assertEqual(self.state(), first)
+            self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+            self.act("inventory.drop", {"stack_id": first["inventory"][0]["id"], "quantity": 1})
+            self.assertEqual(self.client.get(path).json["capacity"]["weight"], 0)
+
+    def test_capacity_summary_preserves_large_values_and_reports_existing_overload(self):
+        amount = 2**63 - 1
+        catalog.INITIAL_ASSETS["items"] = {"trail-ration": amount}
+        stack = self.state()["inventory"][0]
+        with patch.dict(catalog.INVENTORY_RULES, max_stacks=amount, max_weight=amount), \
+                patch.dict(catalog.ITEM_WEIGHTS, {"trail-ration": 2}):
+            path = self.url + "/inventory"
+            capacity = self.client.get(path).json["capacity"]
+            self.assertEqual(capacity["weight"], 2 * amount)
+            self.assertEqual(capacity["weight_text"], str(2 * amount))
+            self.assertEqual(capacity["max_weight_text"], str(amount))
+            self.assertEqual(capacity["max_stacks_text"], str(amount))
+            self.act("inventory.drop", {"stack_id": stack["id"], "quantity": amount - 1})
+            after = self.client.get(path).json["capacity"]
+            self.assertEqual(after["weight"], 2)
+            self.assertNotIn("weight_text", after)
+
     def test_weight_limit_on_merge_bank_restriction_and_withdraw_capacity(self):
         self.state()
         self.seed("silver-scrap", 1)

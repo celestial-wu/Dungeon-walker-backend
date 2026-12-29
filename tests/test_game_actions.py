@@ -136,6 +136,7 @@ class GameActionTest(unittest.TestCase):
             "state_version": 1,
             "container_id": "bank",
             "total_stacks": 0,
+            "capacity": {"max_stacks": 2},
             "bank": [],
         })
 

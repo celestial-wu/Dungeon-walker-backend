@@ -13,7 +13,7 @@ try:
     from .currency_service import CurrencyError, coin_counts, ensure_wallet
     from .economy_service import economy_catalog, initial_asset_receipt
     from .equipment_service import load_equipment
-    from .inventory_service import InventoryError
+    from .inventory_service import InventoryError, capacity_summary
     from .db import connect_db
     from .game_service import GameActionError, bank_is_accessible, execute_action
     from .game_state import (
@@ -27,7 +27,7 @@ except ImportError:
     from currency_service import CurrencyError, coin_counts, ensure_wallet
     from economy_service import economy_catalog, initial_asset_receipt
     from equipment_service import load_equipment
-    from inventory_service import InventoryError
+    from inventory_service import InventoryError, capacity_summary
     from db import connect_db
     from game_service import GameActionError, bank_is_accessible, execute_action
     from game_state import (
@@ -92,10 +92,12 @@ def get_bank(character_id: str):
         if not bank_is_accessible(summary["current_location_id"]):
             return error_response("ACTION_NOT_ALLOWED", "当前地点无法访问银行", 409)
         rows = load_container_stacks(connection, character_id, "bank")
+        capacity = capacity_summary(connection, character_id, "bank", all_rows=rows)
     return jsonify({
         "state_version": summary["state_version"],
         "container_id": "bank",
         "total_stacks": len(rows),
+        "capacity": capacity,
         "bank": [serialize_inventory_stack(row) for row in rows],
     })
 
@@ -195,13 +197,23 @@ def get_inventory(character_id: str):
             after = (anchor["slot_index"], stack_id)
         rows = load_inventory_stacks(connection, character_id, after=after, limit=limit + 1)
         denominations = coin_counts(connection, character_id, summary["copper_total"])
-        initial_assets = initial_asset_receipt(connection, character_id) if after is None else None
+        first_page = {}
+        if after is None:
+            initial_assets = initial_asset_receipt(connection, character_id)
+            if initial_assets:
+                first_page["initial_assets"] = initial_assets
+            capacity = capacity_summary(
+                connection, character_id, "inventory",
+                all_rows=rows if len(rows) == summary["total_stacks"] else None,
+            )
+            if capacity:
+                first_page["capacity"] = capacity
 
     has_more = len(rows) > limit
     return jsonify({
         "state_version": version,
         "currency": serialize_currency(summary["copper_total"], denominations),
-        **({"initial_assets": initial_assets} if initial_assets else {}),
+        **first_page,
         "total_stacks": summary["total_stacks"],
         "inventory": [serialize_inventory_stack(row) for row in rows[:limit]],
         "has_more": has_more,
