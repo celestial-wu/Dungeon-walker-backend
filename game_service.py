@@ -536,35 +536,66 @@ def _execute_rest(connection: sqlite3.Connection, state: dict, payload: dict) ->
     }
 
 
-def _execute_travel(connection: sqlite3.Connection, character, state: dict, payload: dict, event_id: str) -> dict:
-    validate_intent(payload, "destination_id")
-    destination_id = payload.get("destination_id")
-    if not isinstance(destination_id, str) or not destination_id:
-        raise GameActionError(
-            "VALIDATION_FAILED",
-            "必须提供目的地",
-            422,
-            [{"field": "payload.destination_id", "message": "必须是非空字符串"}],
-        )
-    destination = TRAVEL_LOCATIONS.get(destination_id)
-    if destination is None:
-        raise GameActionError("CONTENT_NOT_FOUND", "目的地不存在", 404)
-    if destination_id == state["current_location_id"]:
-        raise GameActionError("ACTION_NOT_ALLOWED", "已经在该地点", 409)
-    if destination_id not in TRAVEL_ROUTES.get(state["current_location_id"], set()):
-        raise GameActionError("ACTION_NOT_ALLOWED", "当前地点没有通往该目的地的路线", 409)
-    if character["level"] < destination["minimum_level"]:
-        raise GameActionError("ACTION_NOT_ALLOWED", "角色等级不足，无法前往该地点", 409)
-
-    cost = TRAVEL_RULES["cost_copper"]
+def _travel_option(origin: str, destination_id: str, time_of_day: str) -> dict:
+    """Use the same public terms for the route list and settlement."""
+    destination = TRAVEL_LOCATIONS[destination_id]
+    cost = TRAVEL_RULES.get("cost_copper")
+    advance = TRAVEL_RULES.get("advance_time")
     if type(cost) is not int or not 0 <= cost <= MAX_SQLITE_INTEGER:
         raise GameActionError("INTERNAL_ERROR", "旅行费用配置异常", 500)
+    if not isinstance(destination, dict) or time_of_day not in TIME_OF_DAY_NEXT:
+        raise GameActionError("INTERNAL_ERROR", "旅行路线或时段配置异常", 500)
+    minutes = destination.get("travel_minutes")
+    level = destination.get("minimum_level")
+    name = destination.get("name")
+    region = destination.get("region", "")
+    if (type(advance) is not bool or type(minutes) is not int or not 0 <= minutes <= MAX_JS_SAFE_INTEGER
+            or type(level) is not int or not 1 <= level <= MAX_JS_SAFE_INTEGER
+            or not isinstance(name, str) or not name.strip() or not isinstance(region, str)):
+        raise GameActionError("INTERNAL_ERROR", "旅行路线配置异常", 500)
+    option = {
+        "from_location_id": origin, "destination_id": destination_id,
+        "destination_name": name, "region": region, "minimum_level": level,
+        "travel_minutes": minutes, "cost_copper": cost,
+        "arrival_time_of_day": TIME_OF_DAY_NEXT[time_of_day] if advance else time_of_day,
+    }
+    option["travel_version"] = request_hash({**option, "departure_time_of_day": time_of_day})
+    if cost > MAX_JS_SAFE_INTEGER:
+        option["cost_copper_text"] = str(cost)
+    return option
+
+
+def travel_options(origin: str, time_of_day: str) -> list[dict]:
+    routes = TRAVEL_ROUTES.get(origin, set())
+    return [
+        _travel_option(origin, destination_id, time_of_day)
+        for destination_id in TRAVEL_LOCATIONS if destination_id != origin and destination_id in routes
+    ]
+
+
+def _execute_travel(connection: sqlite3.Connection, character, state: dict, payload: dict, event_id: str) -> dict:
+    fields = ("destination_id", "travel_version") if "travel_version" in payload else ("destination_id",)
+    validate_intent(payload, *fields)
+    destination_id = payload["destination_id"]
+    origin = state["current_location_id"]
+    if destination_id not in TRAVEL_LOCATIONS:
+        raise GameActionError("CONTENT_NOT_FOUND", "目的地不存在", 404)
+    if destination_id == origin:
+        raise GameActionError("ACTION_NOT_ALLOWED", "已经在该地点", 409)
+    if destination_id not in TRAVEL_ROUTES.get(origin, set()):
+        raise GameActionError("ACTION_NOT_ALLOWED", "当前地点没有通往该目的地的路线", 409)
+
+    option = _travel_option(origin, destination_id, state["time_of_day"])
+    if "travel_version" in payload and payload["travel_version"] != option["travel_version"]:
+        raise GameActionError("TRAVEL_ROUTE_CHANGED", "旅行条件已变化，未扣款，请重新确认。", 409)
+    if character["level"] < option["minimum_level"]:
+        raise GameActionError("ACTION_NOT_ALLOWED", "角色等级不足，无法前往该地点", 409)
+
+    cost = option["cost_copper"]
     if cost:
         apply_currency_delta(connection, character["id"], -cost, "travel.move", event_id)
 
-    next_time = state["time_of_day"]
-    if TRAVEL_RULES["advance_time"]:
-        next_time = TIME_OF_DAY_NEXT.get(next_time, "day")
+    next_time = option["arrival_time_of_day"]
     connection.execute(
         """
         UPDATE game_states
@@ -574,11 +605,12 @@ def _execute_travel(connection: sqlite3.Connection, character, state: dict, payl
         (destination_id, next_time, utc_now(), state["character_id"]),
     )
     return {
-        "from_location_id": state["current_location_id"],
+        "from_location_id": origin,
         "destination_id": destination_id,
-        "destination_name": destination["name"],
-        "travel_minutes": destination["travel_minutes"],
-        "cost_copper": TRAVEL_RULES["cost_copper"],
+        "destination_name": option["destination_name"],
+        "travel_minutes": option["travel_minutes"],
+        "cost_copper": cost,
+        **({"cost_copper_text": str(cost)} if cost > MAX_JS_SAFE_INTEGER else {}),
         "time_of_day": next_time,
     }
 

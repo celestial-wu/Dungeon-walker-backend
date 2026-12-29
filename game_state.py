@@ -17,7 +17,6 @@ except ImportError:
     from game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
 
 
-LOCATION_NAMES = {location_id: data["name"] for location_id, data in TRAVEL_LOCATIONS.items()}
 MAX_JS_SAFE_INTEGER = 2**53 - 1
 
 
@@ -175,6 +174,7 @@ def serialize_inventory_stack(stack: sqlite3.Row) -> dict:
 def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_copper: int = 0, *,
                          denominations=None, equipment=None) -> dict:
     derived = json.loads(character["derived_stats_json"])
+    location_id = state["current_location_id"]
     maximum = int((derived.get("hit_points") or {}).get("maximum", state["hp_current"]))
     snapshot = {
         "version": state["state_version"],
@@ -195,8 +195,8 @@ def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_c
         "armor_class": derived.get("armor_class"),
         "tactic_id": state["tactic_id"],
         "location": {
-            "id": state["current_location_id"],
-            "name": LOCATION_NAMES.get(state["current_location_id"], state["current_location_id"]),
+            "id": location_id,
+            "name": TRAVEL_LOCATIONS.get(location_id, {}).get("name", location_id),
         },
         "time_of_day": state["time_of_day"],
     }

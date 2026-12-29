@@ -831,6 +831,148 @@ class EquipmentEconomyTest(unittest.TestCase):
         for name, payload in (("shop.buy", BUY), ("income.start", EARN), ("craft.start", CRAFT)):
             self.act(name, payload, 2, error="ACTION_NOT_ALLOWED")
 
+    def travel_intent(self, destination="river"):
+        response = self.client.get(self.url + "/travel")
+        self.assertEqual(response.status_code, 200, response.json)
+        route = next(r for r in response.json["routes"] if r["destination_id"] == destination)
+        return {"destination_id": destination, "travel_version": route["travel_version"]}
+
+    @patch.dict(catalog.TRAVEL_ROUTES, camp={"camp", "river", "tower"})
+    def test_travel_confirmation_read_only_owner_and_routes(self):
+        path = self.url + "/travel"
+        other = main.app.test_client()
+        self.assertEqual(other.get(path).status_code, 401)
+        other.post("/api/v1/auth/register", json={"username": "visitor", "password": "test-pass"})
+        self.assertEqual(other.get(path).status_code, 404)
+        self.assertEqual(self.client.get(path + "?from_location_id=river").status_code, 422)
+        info = self.client.get(path).json
+        self.assertEqual(info["state_version"], 1)
+        river, tower = info["routes"]
+        self.assertRegex(river.pop("travel_version"), r"^[0-9a-f]{64}$")
+        self.assertEqual(river, {
+            "from_location_id": "camp", "destination_id": "river", "destination_name": "寇托斯河谷",
+            "minimum_level": 1, "region": "寇托斯山脉", "travel_minutes": 30,
+            "arrival_time_of_day": "night", "cost_copper": 0,
+        })
+        self.assertEqual((tower["destination_id"], tower["minimum_level"]), ("tower", 2))
+        with patch.dict(catalog.TRAVEL_ROUTES, camp=set()):
+            self.assertEqual(self.client.get(path).json["routes"], [])
+        for table in ("game_states", "character_wallets", "currency_ledger", "game_logs"):
+            self.assertFalse(self.rows(f"SELECT * FROM {table}"))
+
+    @patch.dict(catalog.TRAVEL_RULES, cost_copper=5)
+    @patch.dict(catalog.TRAVEL_LOCATIONS["river"], name="河谷渡口", travel_minutes=17)
+    def test_travel_confirmation_charge_replay_and_return_route(self):
+        payload = self.travel_intent()
+        first = self.act("travel.move", payload)
+        self.assertEqual(first["result"], {
+            "from_location_id": "camp", "destination_id": "river", "destination_name": "河谷渡口",
+            "cost_copper": 5, "travel_minutes": 17, "time_of_day": "night",
+        })
+        with patch.dict(catalog.TRAVEL_RULES, cost_copper=10):
+            self.assertEqual(self.act("travel.move", payload), first)
+        current = self.state()
+        self.assertEqual(current["location"], {"id": "river", "name": "河谷渡口"})
+        self.assertEqual(current["currency"]["copper_total"], 120)
+        self.assertEqual(self.rows("SELECT action_event_id, delta_copper, balance_after FROM currency_ledger "
+                                   "WHERE reason_code='travel.move'"), [(first["logs"][0]["event_id"], -5, 120)])
+        info = self.client.get(self.url + "/travel").json
+        self.assertEqual(info["state_version"], 2)
+        self.assertEqual({r["destination_id"] for r in info["routes"]}, {"camp", "tower", "harbor"})
+        self.assertTrue(all(r["from_location_id"] == "river" and r["arrival_time_of_day"] == "day"
+                            for r in info["routes"]))
+        with patch.dict(catalog.TRAVEL_RULES, cost_copper=0, advance_time=False):
+            back = self.act("travel.move", self.travel_intent("camp"), 2)
+            self.assertEqual(back["result"]["time_of_day"], "night")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(2,)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (-5,)])
+
+    def test_travel_confirmation_changed_terms_require_new_confirmation(self):
+        before = self.state()
+        payload = self.travel_intent()
+        river = catalog.TRAVEL_LOCATIONS["river"]
+        for rules, change in (
+            (catalog.TRAVEL_RULES, {"cost_copper": 5}), (catalog.TRAVEL_RULES, {"advance_time": False}),
+            (river, {"name": "新渡口"}), (river, {"travel_minutes": 31}), (river, {"minimum_level": 2}),
+        ):
+            with self.subTest(change=change), patch.dict(rules, change):
+                self.assertNotEqual(payload, self.travel_intent())
+                self.act("travel.move", payload, error="TRAVEL_ROUTE_CHANGED")
+        with patch.dict(catalog.TRAVEL_ROUTES, camp={"tower"}):
+            self.act("travel.move", payload, error="ACTION_NOT_ALLOWED")
+        self.act("travel.move", {**payload, "destination_id": "harbor"}, error="TRAVEL_ROUTE_CHANGED")
+        self.act("travel.move", self.travel_intent("tower"), error="ACTION_NOT_ALLOWED")
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        with patch.dict(catalog.TRAVEL_RULES, cost_copper=5):
+            self.act("travel.move", self.travel_intent())
+        self.assertEqual(self.state()["currency"]["copper_total"], 120)
+
+    @patch.dict(catalog.TRAVEL_RULES, cost_copper=126)
+    def test_travel_confirmation_rejects_bad_inputs_and_unaffordable_fares(self):
+        before = self.state()
+        payload = self.travel_intent()
+        for change in ({"cost_copper": 0}, {"travel_minutes": 0}, {"time_of_day": "day"},
+                       {"destination_id": []}, {"travel_version": None}, {"travel_version": ""}):
+            self.act("travel.move", {**payload, **change}, error="VALIDATION_FAILED")
+        self.act("travel.move", payload, error="INSUFFICIENT_FUNDS")
+        for rules, change in (
+            (catalog.TRAVEL_RULES, {"cost_copper": True}), (catalog.TRAVEL_RULES, {"cost_copper": -1}),
+            (catalog.TRAVEL_RULES, {"cost_copper": 2**63}), (catalog.TRAVEL_RULES, {"advance_time": 1}),
+            (catalog.TRAVEL_LOCATIONS["river"], {"travel_minutes": -1}),
+            (catalog.TRAVEL_LOCATIONS["river"], {"minimum_level": 0}),
+        ):
+            with self.subTest(change=change), patch.dict(rules, change):
+                self.assertEqual(self.client.get(self.url + "/travel").json["error"]["code"], "INTERNAL_ERROR")
+                self.act("travel.move", payload, error="INTERNAL_ERROR")
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+
+    @patch.dict(catalog.TRAVEL_RULES, cost_copper=125)
+    def test_travel_confirmation_late_error_rolls_back_and_allows_retry(self):
+        before = self.state()
+        payload = self.travel_intent()
+        with patch.object(game_service, "_write_action_log", side_effect=RuntimeError("test rollback")):
+            with self.assertRaisesRegex(RuntimeError, "test rollback"):
+                self.act("travel.move", payload)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.act("travel.move", payload)
+        self.assertEqual(self.state()["currency"]["copper_total"], 0)
+        with closing(main.connect_db()) as connection:
+            self.assertTrue(audit_database(connection)["ok"])
+
+    @patch.dict(catalog.TRAVEL_RULES, cost_copper=2**53 + 1)
+    def test_travel_confirmation_concurrent_large_fare_deducted_once(self):
+        fare = 2**53 + 1
+        catalog.INITIAL_ASSETS["copper"] = fare * 2
+        self.state()
+        self.assertEqual(self.client.get(self.url + "/travel").json["routes"][0]["cost_copper_text"], str(fare))
+        body = {"action": "travel.move", "payload": self.travel_intent(), "expected_state_version": 1}
+        gate = threading.Barrier(2)
+
+        def attempt(key):
+            with closing(main.connect_db()) as connection:
+                gate.wait(timeout=5)
+                try:
+                    receipt = game_service.execute_action(connection, self.cid, self.character["owner_id"], body, key)
+                    return receipt["result"]["cost_copper_text"]
+                except game_service.GameActionError as error:
+                    return error.code
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(attempt, ("first", "second")))
+        self.assertCountEqual(results, [str(fare), "STATE_VERSION_CONFLICT"])
+        self.assertEqual(self.state()["currency"]["copper_total_text"], str(fare))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(2 * fare,), (-fare,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_action_requests"), [(1,)])
+        logs = self.client.get(self.url + "/state").json["logs"]
+        self.assertEqual([log["detail"]["cost_copper_text"] for log in logs], [str(fare)])
+
     def test_capacity_summary_read_only_optional_limits_and_ownership(self):
         path = self.url + "/inventory"
         self.assertNotIn("capacity", self.client.get(path).json)

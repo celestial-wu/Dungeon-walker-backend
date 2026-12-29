@@ -15,7 +15,7 @@ try:
     from .equipment_service import load_equipment
     from .inventory_service import InventoryError, capacity_summary
     from .db import connect_db
-    from .game_service import GameActionError, bank_is_accessible, execute_action
+    from .game_service import GameActionError, bank_is_accessible, execute_action, travel_options
     from .game_state import (
         ensure_game_state, load_container_stacks, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
@@ -29,7 +29,7 @@ except ImportError:
     from equipment_service import load_equipment
     from inventory_service import InventoryError, capacity_summary
     from db import connect_db
-    from game_service import GameActionError, bank_is_accessible, execute_action
+    from game_service import GameActionError, bank_is_accessible, execute_action, travel_options
     from game_state import (
         ensure_game_state, load_container_stacks, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
@@ -63,6 +63,31 @@ def get_economy(character_id: str):
         ).fetchone()
         catalog = economy_catalog(connection, character, state["current_location_id"] if state else "camp")
         return jsonify({"state_version": state["state_version"] if state else 1, **catalog})
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/travel")
+@login_required
+def get_travel(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "旅行路线不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        state = connection.execute(
+            """
+            SELECT COALESCE(s.state_version, 1) AS state_version,
+                   COALESCE(s.current_location_id, 'camp') AS origin,
+                   COALESCE(s.time_of_day, 'day') AS time_of_day
+            FROM characters AS c
+            LEFT JOIN game_states AS s ON s.character_id = c.id
+            WHERE c.id = ? AND c.owner_id = ?
+            """,
+            (character_id, session["user_id"]),
+        ).fetchone()
+    if state is None:
+        return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+    return jsonify({
+        "state_version": state["state_version"],
+        "routes": travel_options(state["origin"], state["time_of_day"]),
+    })
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/bank")

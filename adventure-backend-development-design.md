@@ -290,6 +290,13 @@
 - 存取成功后递增状态版本并写入日志，动作幂等表保证重放不重复移动。现有 `inventory_stacks.container_id` 已支持银行容器，无需新增迁移。
 - `BANK_RULES` 默认没有访问地点且容量未配置，因此银行功能默认关闭。物品重量、绑定、容量换算和正式银行地点待产品确认。
 
+#### 旅行路线
+
+`GET /api/v1/game/<character_id>/travel`
+
+- 仅角色主人可读，不接受查询参数。返回 `state_version` 和当前起点有直达路线的 `routes`，不包含起点自身。查询不创建冒险状态、钱包或发放初始资产。
+- 每条路线包含 `from_location_id`、`destination_id`、`destination_name`、`region`、`minimum_level`、`travel_minutes`、`cost_copper`、`arrival_time_of_day` 和 `travel_version`。等级或余额不足的路线仍可查看。旅费超出 JavaScript 安全整数范围时，路线、结算结果和日志明细另附 `cost_copper_text`。
+
 ### 8.3 动作入口
 
 `POST /api/v1/game/<character_id>/actions`
@@ -308,7 +315,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 
 - `exploration.start`
 - `rest.start`，payload 含 `kind: short|long` 和可选休息地点 ID
-- `travel.move`，payload 含 `destination_id`
+- `travel.move`，页面提交 `destination_id` 和所选路线的 `travel_version`
 - 阶段 2 增加 `inventory.move`、`inventory.use`、`inventory.drop`、`inventory.sort`、`equipment.equip`、`equipment.unequip`、`shop.buy`、`bank.deposit`、`bank.withdraw`、`income.start`、`craft.start`、`currency.exchange`
 - 阶段 3 增加 `quest.accept`、`quest.claim`、`mail.read`、`mail.claim` 等
 
@@ -386,6 +393,8 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 ### 9.4 旅行
 
 服务端验证起点到目的地存在路线、地点解锁、最低等级、货币/物资和当前活动状态。成功后更新位置、消耗成本、推进时间和写日志。前端保留确认对话框，但确认后发动作请求。旅行中的探索进度按具体规则保留或清除，不能让前端决定。
+
+当前页面按角色版本读取路线，与结算共用服务端配置。路线版本绑定起点、目的地、名称、地区、最低等级、旅费、耗时和出发及抵达时段。确认前条件变化时，服务端返回 409 `TRAVEL_ROUTE_CHANGED`，页面刷新路线并等待重新确认。路线已撤销或目的地已移除时同样拒绝出发。角色版本冲突时重新同步状态。旧客户端可仅传 `destination_id`，此时按提交时的配置结算，不校验预览版本。客户端不能指定费用或抵达时段。
 
 ### 9.5 物品、背包、银行和装备
 
@@ -584,6 +593,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - [x] **货币兑换确认**。店铺实时预览可换数量和兑换后的金、银、铜币数量。汇率变化后拒绝旧确认并刷新面额。服务端只允许整枚兑换，钱包总额和时段保持不变，重试只结算一次。
 - [x] **初始资产一次性发放与核对**。首次创建冒险状态时按配置发放铜币和物品。背包可展开查看发放记录，花费、堆叠合并或丢弃不改变原始发放数量。已初始化角色不会因配置变化补发。
 - [x] **背包和银行的容量与负重显示**。两个容器分别显示已用组数、负重和对应上限，满额或超限时提示。背包负重包含尚未加载的分页，存取后同步更新两边的数值。
+- [x] **旅行费用确认**。旅行列表按当前地点显示直达路线、等级要求、旅费、预计余额、耗时和抵达时段。余额不足时显示差额。条件变化后需重新确认，同一次旅行重试不会重复扣款。
 - [ ] 正式初始资产的种类和数量、物品来源、银行访问地点和正式物品目录待确认，暂不从旧浏览器演示数据导入。
 
 #### 装备穿戴和卸下
@@ -770,6 +780,30 @@ BANK_RULES.update(access_location_ids={"camp"}, max_stacks=1, max_weight=4)
 4. 取出银行中的 2 枚银质碎片。背包恢复到第 1 步，银行容量为 0 / 1 组、负重为 0 / 4。刷新后数值保持一致。
 
 全量逻辑测试通过 179 项。离线页面验证了存取、满格合并、超重拒绝、24 组物品分页和失败重试、缺失重量提示及移动端大整数显示。测试使用临时数据库，未启动服务。
+
+#### 本次验证 · 旅行费用确认
+
+2026-12-29 逻辑测试通过，等待用户验证。无需数据库迁移。默认旅费仍为 0 铜币，抵达后推进一个时段。正式路线、等级、旅费及时间规则待确认。
+
+在后端目录运行 9 项旅行相关测试，其中 6 项为新增的确认测试。全量逻辑测试共 185 项，全部通过。测试使用临时数据库，未启动服务。
+
+```powershell
+.\venv\Scripts\python.exe -B -m unittest tests.test_equipment_economy tests.test_game_actions -k travel -v
+```
+
+页面验收请使用独立测试库。在 `game_catalog.py` 末尾临时加入以下配置，验收后移除。
+
+```python
+INITIAL_ASSETS.update(copper=12)
+TRAVEL_RULES.update(cost_copper=7, advance_time=True)
+```
+
+1. 用尚未初始化冒险状态的 1 级角色进入营地，打开“旅行”。山脊断塔显示等级不足。寇托斯河谷显示旅费 7 铜币、预计剩余 5 铜币、耗时 30 分钟、预计入夜抵达。
+2. 选择河谷并取消。余额仍为 12 铜币，角色仍在营地，时段和日志不变。
+3. 再次选择河谷并确认。应返回冒险页，地点变为寇托斯河谷，时段为入夜，余额为 5 铜币。打开机制明细可核对旅费，刷新后只有一条旅行记录。
+4. 再次打开“旅行”。列表不包含河谷，返回营地还差 2 铜币，无法提交。
+
+离线页面另验证了改价后重新确认、角色版本变化、响应丢失后重试、路线查询失败后刷新、空列表、免费旅行和 320 像素宽度下的大额旅费显示。并发请求只扣款一次，模拟日志写入失败后扣款、位置与时段全部回滚。
 
 验收：
 
