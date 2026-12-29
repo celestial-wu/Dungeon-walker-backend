@@ -357,6 +357,163 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
         self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
 
+    def income_activity(self):
+        response = self.client.get(self.url + "/economy")
+        self.assertEqual(response.status_code, 200, response.json)
+        return response.json["activities"][0]
+
+    def test_income_confirmation_preview_matches_all_rolls_and_extreme_difficulties(self):
+        source = Mock(side_effect=[(i + 0.5) / 20 for i in range(20)])
+        main.app.config["GAME_RANDOM_SOURCE"] = source
+        rule = catalog.INCOME_ACTIVITIES["watch"]
+        for dc, percent in ((1, 100), (3, 100), (4, 95), (22, 5), (23, 0), (2**63 - 1, 0)):
+            with self.subTest(dc=dc), patch.dict(rule, dc=dc):
+                activity = self.income_activity()
+                self.assertEqual(activity["success_percent"], percent)
+                self.assertNotIn("dc", activity)
+        activity = self.income_activity()
+        self.assertEqual(activity["success_percent"], 55)
+        self.assertRegex(activity["activity_version"], r"^[0-9a-f]{64}$")
+        source.assert_not_called()
+        self.assertFalse(self.rows("SELECT * FROM game_states"))
+
+        payload = {**EARN, "activity_version": activity["activity_version"]}
+        successes = 0
+        for die in range(1, 21):
+            receipt = self.act("income.start", payload, die)
+            result = receipt["result"]
+            self.assertEqual(result["die"], die)
+            self.assertEqual(result["success"], die >= 10)
+            self.assertEqual(result["reward_copper"], 8 if die >= 10 else 0)
+            self.assertEqual(result["time_of_day"], "night" if die % 2 else "day")
+            self.assertEqual(self.act("income.start", payload, die), receipt)
+            successes += result["success"]
+        self.assertEqual(successes * 5, activity["success_percent"])
+        self.assertEqual(source.call_count, 20)
+        self.assertEqual(self.state()["currency"]["copper_total"], 125 + successes * 8)
+        credits = self.rows("SELECT COUNT(*) FROM currency_ledger WHERE reason_code='income.start'")
+        self.assertEqual(credits, [(successes,)])
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(20,)])
+
+    def test_income_confirmation_rejects_changed_terms_before_rolling_and_can_reconfirm(self):
+        before = self.state()
+        source = Mock(return_value=0.99)
+        main.app.config["GAME_RANDOM_SOURCE"] = source
+        activity = self.income_activity()
+        payload = {**EARN, "activity_version": activity["activity_version"]}
+        rule = catalog.INCOME_ACTIVITIES["watch"]
+        for change in ({"name": "巡逻"}, {"skill_id": "stealth"}, {"dc": 13},
+                       {"reward_copper": 9}, {"advance_time": False}):
+            with self.subTest(change=change), patch.dict(rule, change):
+                response = self.client.post(self.url + "/actions", json={
+                    "action": "income.start", "expected_state_version": 1, "payload": payload,
+                }, headers={"Idempotency-Key": "watch", "X-CSRF-Token": self.token})
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json["error"]["code"], "INCOME_ACTIVITY_CHANGED")
+        self.assertEqual(self.state(), before)
+
+        derived = self.character["derived"]
+        derived["skills"]["perception"] = -1
+        with closing(main.connect_db()) as connection, connection:
+            connection.execute("UPDATE characters SET derived_stats_json=? WHERE id=?", (json.dumps(derived), self.cid))
+        self.act("income.start", payload, key="watch", error="INCOME_ACTIVITY_CHANGED")
+        source.assert_not_called()
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+
+        with patch.dict(rule, reward_copper=9, advance_time=False):
+            updated = self.income_activity()
+            self.assertEqual(updated["success_percent"], 40)
+            confirmed = {**EARN, "activity_version": updated["activity_version"]}
+            receipt = self.act("income.start", confirmed, key="watch")
+        self.assertEqual(receipt["result"]["bonus"], -1)
+        self.assertEqual(receipt["result"]["balance_after"], 134)
+        self.assertEqual(self.state()["time_of_day"], "day")
+        self.assertEqual(self.act("income.start", confirmed, key="watch"), receipt)
+        self.act("income.start", payload, key="watch", error="IDEMPOTENCY_KEY_REUSED")
+        self.act("income.start", payload, key="other", error="STATE_VERSION_CONFLICT")
+        source.assert_called_once_with()
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (9,)])
+
+    def test_income_confirmation_validates_intent_eligibility_and_rollback(self):
+        before = self.state()
+        source = Mock(return_value=0.45)
+        main.app.config["GAME_RANDOM_SOURCE"] = source
+        rule = catalog.INCOME_ACTIVITIES["watch"]
+        activity = self.income_activity()
+        payload = {**EARN, "activity_version": activity["activity_version"]}
+        for fields in ({"activity_version": None}, {"activity_version": ""}, {"dc": 1}, {"bonus": 10},
+                       {"success": True}, {"die": 20}, {"success_percent": 100}, {"reward_copper": 100},
+                       {"skill_id": "stealth"}, {"advance_time": False}):
+            with self.subTest(fields=fields):
+                self.act("income.start", {**payload, **fields}, error="VALIDATION_FAILED")
+        for change in ({"location_ids": {"river"}}, {"class_ids": {"wizard"}}, {"minimum_level": 2}):
+            with self.subTest(change=change), patch.dict(rule, change):
+                self.assertEqual(self.client.get(self.url + "/economy").json["activities"], [])
+                self.act("income.start", payload, error="ACTION_NOT_ALLOWED")
+        source.assert_not_called()
+        with patch.object(game_service, "_write_action_log", side_effect=RuntimeError("test rollback")):
+            with self.assertRaises(RuntimeError):
+                self.act("income.start", payload)
+        self.assertEqual(self.state(), before)
+        self.assertFalse(self.rows("SELECT * FROM game_logs"))
+        self.assertFalse(self.rows("SELECT * FROM game_action_requests"))
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger"), [(125,)])
+        receipt = self.act("income.start", payload)
+        self.assertEqual(receipt["result"]["balance_after"], 133)
+        self.assertEqual(self.rows("SELECT action_event_id FROM currency_ledger WHERE reason_code='income.start'"),
+                         [(receipt["logs"][0]["event_id"],)])
+        with closing(main.connect_db()) as connection:
+            self.assertTrue(audit_database(connection)["ok"])
+
+    def test_income_confirmation_missing_or_invalid_skill_cannot_roll(self):
+        before = self.state()
+        source = Mock()
+        main.app.config["GAME_RANDOM_SOURCE"] = source
+        payload = {**EARN, "activity_version": self.income_activity()["activity_version"]}
+        for skills in (None, {}, {"perception": True}, {"perception": "2"}):
+            with self.subTest(skills=skills):
+                derived = {**self.character["derived"], "skills": skills}
+                with closing(main.connect_db()) as connection, connection:
+                    connection.execute("UPDATE characters SET derived_stats_json=? WHERE id=?",
+                                       (json.dumps(derived), self.cid))
+                info = self.client.get(self.url + "/economy").json
+                self.assertEqual(info["activities"], [])
+                self.assertTrue(info["offers"])
+                self.act("income.start", payload, error="INTERNAL_ERROR")
+        source.assert_not_called()
+        self.assertEqual(self.state(), before)
+
+    def test_income_confirmation_concurrent_requests_credit_large_reward_once(self):
+        reward = 2**53 + 1
+        catalog.INCOME_ACTIVITIES["watch"]["reward_copper"] = reward
+        activity = self.income_activity()
+        self.assertEqual(activity["reward_copper_text"], str(reward))
+        payload = {**EARN, "activity_version": activity["activity_version"]}
+        body = {"action": "income.start", "payload": payload, "expected_state_version": 1}
+        source = Mock(return_value=0.99)
+        gate = threading.Barrier(2)
+
+        def attempt(key):
+            with closing(main.connect_db()) as connection:
+                gate.wait(timeout=5)
+                try:
+                    receipt = game_service.execute_action(
+                        connection, self.cid, self.character["owner_id"], body, key, random_source=source,
+                    )
+                    return receipt["result"]["balance_after_text"]
+                except game_service.GameActionError as error:
+                    return error.code
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(attempt, ("first", "second")))
+        self.assertCountEqual(results, [str(125 + reward), "STATE_VERSION_CONFLICT"])
+        source.assert_called_once_with()
+        self.assertEqual(self.state()["time_of_day"], "night")
+        self.assertEqual(self.rows("SELECT COUNT(*) FROM game_logs"), [(1,)])
+        self.assertEqual(self.rows("SELECT delta_copper FROM currency_ledger ORDER BY sequence"), [(125,), (reward,)])
+
     def test_roll_and_reward_are_server_owned_even_on_replay(self):
         source = Mock(side_effect=[0, 0.999999999, 0.45])
         main.app.config["GAME_RANDOM_SOURCE"] = source

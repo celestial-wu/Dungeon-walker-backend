@@ -33,9 +33,9 @@ except ImportError:
 
 MAX_JS_INTEGER = 2**53 - 1
 CATALOGS = {
-    "shop.buy": ("offer_id", SHOP_OFFERS),
-    "craft.start": ("recipe_id", CRAFT_RECIPES),
-    "income.start": ("activity_id", INCOME_ACTIVITIES),
+    "shop.buy": ("offer_id", "offer_version", SHOP_OFFERS),
+    "craft.start": ("recipe_id", "recipe_version", CRAFT_RECIPES),
+    "income.start": ("activity_id", "activity_version", INCOME_ACTIVITIES),
 }
 
 
@@ -118,11 +118,15 @@ def _unit_price(rule):
     return rule["price_copper"] - rule.get("discount_copper", 0)
 
 
+def _terms_version(terms):
+    return hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
+
+
 def _offer_version(offer_id, rule):
     # Track what the buyer confirms. Stock is rechecked separately at checkout.
     item_id = rule["item_id"]
     terms = [offer_id, item_id, ITEM_CATALOG[item_id]["name"], _unit_price(rule)]
-    return hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
+    return _terms_version(terms)
 
 
 def _recipe_version(recipe_id, rule):
@@ -132,7 +136,21 @@ def _recipe_version(recipe_id, rule):
                    for item, count in sorted(rule["ingredients"].items())]
     terms = [recipe_id, ingredients, output, ITEM_CATALOG[output]["name"],
              rule["output_quantity"], rule["cost_copper"], rule["advance_time"]]
-    return hashlib.sha256(json.dumps(terms, separators=(",", ":")).encode()).hexdigest()
+    return _terms_version(terms)
+
+
+def _skill_bonuses(character):
+    skills = json.loads(character["derived_stats_json"]).get("skills")
+    if not isinstance(skills, dict):
+        return {}
+    return {skill: bonus for skill, bonus in skills.items() if type(bonus) is int}
+
+
+def _activity_version(activity_id, rule, bonus):
+    skill = rule["skill_id"]
+    terms = [activity_id, rule["name"], skill, CATALOG["skill_names"][skill], bonus,
+             rule["dc"], rule["reward_copper"], rule["advance_time"]]
+    return _terms_version(terms)
 
 
 def _with_exact_text(result):
@@ -145,7 +163,8 @@ def _with_exact_text(result):
 def economy_catalog(connection, character, location):
     """Expose only available choices, never the internal rule dictionaries."""
     result = {"offers": [], "recipes": [], "activities": [], "rates": exchange_rates()}
-    for action, (_, definitions) in CATALOGS.items():
+    skills = _skill_bonuses(character) if INCOME_ACTIVITIES else {}
+    for action, (_, _, definitions) in CATALOGS.items():
         for key, rule in definitions.items():
             if not _valid_rule(action, rule) or not _eligible(rule, character, location):
                 continue
@@ -165,8 +184,15 @@ def economy_catalog(connection, character, location):
                     "advance_time": rule["advance_time"],
                 }))
             else:
+                bonus = skills.get(rule["skill_id"])
+                if bonus is None:
+                    continue
+                # Count passing d20 faces without consuming a roll or exposing the DC.
+                successes = sum(die + bonus >= rule["dc"] for die in range(1, 21))
                 result["activities"].append(_with_exact_text({
                     "id": key, "name": rule["name"], "skill": CATALOG["skill_names"][rule["skill_id"]],
+                    "activity_version": _activity_version(key, rule, bonus),
+                    "success_percent": successes * 5,
                     "reward_copper": rule["reward_copper"], "advance_time": rule["advance_time"],
                 }))
     return result
@@ -226,13 +252,12 @@ def _craft(connection, character_id, recipe_id, rule, event_id):
     return result
 
 
-def _earn(connection, character, activity_id, rule, event_id, random_source):
+def _earn(connection, character_id, activity_id, rule, bonus, event_id, random_source):
     roll = (random_source or secrets.SystemRandom().random)()
     if type(roll) not in (int, float) or not 0 <= roll < 1 or not math.isfinite(roll):
         raise GameActionError("INTERNAL_ERROR", "技能检定随机源异常", 500)
     die = 1 + int(roll * 20)
     skill_id = rule["skill_id"]
-    bonus = json.loads(character["derived_stats_json"])["skills"][skill_id]
     success = die + bonus >= rule["dc"]
     reward = rule["reward_copper"] if success else 0
     result = {
@@ -241,7 +266,7 @@ def _earn(connection, character, activity_id, rule, event_id, random_source):
         "message": f"{rule['name']}检定{'成功' if success else '失败'}，获得 {reward} 铜币。",
     }
     if reward:
-        result["balance_after"] = apply_currency_delta(connection, character["id"], reward, "income.start", event_id)
+        result["balance_after"] = apply_currency_delta(connection, character_id, reward, "income.start", event_id)
     return result
 
 
@@ -251,13 +276,13 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
     if action == "currency.exchange":
         result = exchange_currency(connection, character_id, payload)
     else:
-        field, definitions = CATALOGS[action]
+        field, version_field, definitions = CATALOGS[action]
         # Older clients can omit the catalog version. The adventure page
         # echoes the version it displayed and leaves settlement to the server.
-        version_field = {"shop.buy": "offer_version", "craft.start": "recipe_version"}.get(action)
         fields = (field, version_field) if version_field in payload else (field,)
         validate_intent(payload, *fields, quantity=action == "shop.buy")
         key = payload[field]
+        confirmed_version = payload.get(version_field)
         if not definitions:
             raise GameActionError("ACTION_NOT_ALLOWED", "该功能尚未开放", 409)
         if key not in definitions:
@@ -269,15 +294,20 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
         if not _eligible(rule, character, state["current_location_id"]):
             raise GameActionError("ACTION_NOT_ALLOWED", "当前地点、职业或等级不满足条件", 409)
         if action == "shop.buy":
-            if "offer_version" in payload and payload["offer_version"] != _offer_version(key, rule):
+            if confirmed_version is not None and confirmed_version != _offer_version(key, rule):
                 raise GameActionError("SHOP_OFFER_CHANGED", "商品或价格已变化，本次未扣款，请重新确认。", 409)
             result = _buy(connection, character_id, key, rule, payload["quantity"], event_id)
         elif action == "craft.start":
-            if "recipe_version" in payload and payload["recipe_version"] != _recipe_version(key, rule):
+            if confirmed_version is not None and confirmed_version != _recipe_version(key, rule):
                 raise GameActionError("CRAFT_RECIPE_CHANGED", "配方已变化，本次未消耗材料或铜币，请重新确认。", 409)
             result = _craft(connection, character_id, key, rule, event_id)
         else:
-            result = _earn(connection, character, key, rule, event_id, random_source)
+            bonus = _skill_bonuses(character).get(rule["skill_id"])
+            if bonus is None:
+                raise GameActionError("INTERNAL_ERROR", "角色技能数据异常，本次未结算", 500)
+            if confirmed_version is not None and confirmed_version != _activity_version(key, rule, bonus):
+                raise GameActionError("INCOME_ACTIVITY_CHANGED", "工作条件已变化，本次未进行检定，请重新确认。", 409)
+            result = _earn(connection, character_id, key, rule, bonus, event_id, random_source)
         if rule.get("advance_time"):
             time_of_day = TIME_OF_DAY_NEXT[time_of_day]
     connection.execute("""
