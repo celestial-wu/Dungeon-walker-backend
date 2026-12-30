@@ -139,3 +139,6 @@ QUEST_DEFINITIONS: dict[str, dict] = {}
 
 # Server-created messages for a character's first adventure. No live gifts by default.
 INITIAL_MAIL: dict[str, dict] = {}
+
+# Reviewed system notices only. Each entry must explicitly select a location or None (global).
+BOARD_NOTICES: dict[str, dict] = {}

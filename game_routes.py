@@ -9,6 +9,7 @@ from flask import Blueprint, current_app, jsonify, request, session
 
 try:
     from .auth import login_required
+    from .board_service import board_page
     from .csrf import csrf_is_valid, csrf_token
     from .currency_service import CurrencyError, coin_counts, ensure_wallet
     from .economy_service import economy_catalog, initial_asset_receipt
@@ -25,6 +26,7 @@ try:
     from .mail_service import inbox_page
 except ImportError:
     from auth import login_required
+    from board_service import board_page
     from csrf import csrf_is_valid, csrf_token
     from currency_service import CurrencyError, coin_counts, ensure_wallet
     from economy_service import economy_catalog, initial_asset_receipt
@@ -69,14 +71,37 @@ def get_economy(character_id: str):
         return jsonify({"state_version": state["state_version"] if state else 1, **catalog})
 
 
+def _page_args(label: str) -> tuple[str | None, int]:
+    if any(key not in ("before", "limit") or len(values) != 1 for key, values in request.args.lists()):
+        raise GameActionError("VALIDATION_FAILED", f"{label}只接受单个 before 和 limit 参数", 422)
+    limit = request.args.get("limit", "20")
+    if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
+        raise GameActionError("VALIDATION_FAILED", f"{label}分页数量必须为 1 到 100 之间的整数", 422)
+    return request.args.get("before"), int(limit)
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/board")
+@login_required
+def get_board(character_id: str):
+    before, limit = _page_args("公告板")
+    with closing(connect_db(current_app)) as connection:
+        state = connection.execute("""
+            SELECT COALESCE(s.state_version, 1) AS version, COALESCE(s.current_location_id, 'camp') AS location_id
+            FROM characters c LEFT JOIN game_states s ON s.character_id = c.id
+            WHERE c.id = ? AND c.owner_id = ?
+        """, (character_id, session["user_id"])).fetchone()
+    if state is None:
+        return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+    page = board_page(state["location_id"], before, limit)
+    response = jsonify({"state_version": state["version"], **page})
+    response.cache_control.no_store = True
+    return response
+
+
 @game_api_bp.get("/api/v1/game/<character_id>/mail")
 @login_required
 def get_mail(character_id: str):
-    if any(key not in ("before", "limit") or len(values) != 1 for key, values in request.args.lists()):
-        return error_response("VALIDATION_FAILED", "邮箱只接受单个 before 和 limit 参数", 422)
-    limit = request.args.get("limit", "20")
-    if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
-        return error_response("VALIDATION_FAILED", "邮件分页数量必须为 1 到 100 之间的整数", 422)
+    before, limit = _page_args("邮箱")
     with closing(connect_db(current_app)) as connection:
         connection.execute("BEGIN")
         owner = connection.execute("""
@@ -86,7 +111,7 @@ def get_mail(character_id: str):
         """, (character_id, session["user_id"])).fetchone()
         if owner is None:
             return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
-        page = inbox_page(connection, character_id, request.args.get("before"), int(limit))
+        page = inbox_page(connection, character_id, before, limit)
     return jsonify({"state_version": owner["version"], **page})
 
 
