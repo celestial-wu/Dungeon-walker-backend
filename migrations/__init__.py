@@ -20,6 +20,7 @@ MIGRATION_MODULES = (
     "migrations.010_mail",
     "migrations.011_battles",
     "migrations.012_parties",
+    "migrations.013_party_quests",
 )
 
 

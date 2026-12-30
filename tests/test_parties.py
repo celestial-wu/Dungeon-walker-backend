@@ -153,6 +153,7 @@ class PartyTest(unittest.TestCase):
             "captain_name": captain["character"]["name"],
             "member_count": 1,
             "member_limit": 4,
+            "joining_locked": False,
         })
         self.assertEqual((self.rows("SELECT id, version FROM parties"), self.rows("SELECT COUNT(*) FROM party_events")), before)
         self.assertNotIn("members", preview.json["party"])

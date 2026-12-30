@@ -137,6 +137,9 @@ EXCHANGE_RATES: dict[str, int] = {}
 # One-time exploration quests. Only test fixtures supply content until rules are approved.
 QUEST_DEFINITIONS: dict[str, dict] = {}
 
+# Group quest content stays disabled until task items and rewards are approved.
+PARTY_QUEST_DEFINITIONS: dict[str, dict] = {}
+
 # Server-created messages for a character's first adventure. No live gifts by default.
 INITIAL_MAIL: dict[str, dict] = {}
 

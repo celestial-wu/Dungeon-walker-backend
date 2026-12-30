@@ -38,6 +38,7 @@ try:
     from .inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from .progression_service import award_experience
     from .quest_service import execute_quest, record_exploration
+    from .party_quest_service import claim_party_quest, record_party_exploration
     from .mail_service import execute_mail
 except ImportError:
     from battle_service import execute_battle
@@ -67,6 +68,7 @@ except ImportError:
     from inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from progression_service import award_experience
     from quest_service import execute_quest, record_exploration
+    from party_quest_service import claim_party_quest, record_party_exploration
     from mail_service import execute_mail
 
 
@@ -816,6 +818,12 @@ def _execute_exploration(
         for update in progress:
             status = "已完成，可领取奖励" if update["completed"] else f"探索进度 {update['progress']}/{update['required']}"
             result["message"] += f" 「{update['title']}」{status}。"
+    party_progress = record_party_exploration(connection, character["id"], location_id, event_id)
+    if party_progress:
+        result["party_quest_progress"] = party_progress
+        for update in party_progress:
+            status = "已完成，可领取个人奖励" if update["completed"] else f"队伍探索进度 {update['progress']}/{update['required']}"
+            result["message"] += f" 「{update['title']}」{status}。"
     return result
 
 
@@ -923,6 +931,13 @@ def execute_action(
             result = _execute_travel(connection, character, state, action_payload, event_id)
         elif action in ("quest.accept", "quest.claim"):
             result = execute_quest(connection, character, state, action, action_payload, event_id)
+        elif action == "party.quest.claim":
+            validate_intent(action_payload, "party_quest_id")
+            result = claim_party_quest(connection, character_id, action_payload["party_quest_id"], event_id, utc_now())
+            connection.execute("""
+                UPDATE game_states SET state_version = state_version + 1, updated_at = ?
+                WHERE character_id = ?
+            """, (utc_now(), character_id))
         elif action in ("mail.read", "mail.claim"):
             result = execute_mail(connection, character_id, action, action_payload, event_id)
         elif action == "exploration.start":

@@ -43,7 +43,7 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012"])
+        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013"])
         self.assertTrue(
             {
                 "users",
@@ -69,6 +69,10 @@ class MigrationTest(unittest.TestCase):
                 "party_requests",
                 "party_events",
                 "party_action_requests",
+                "party_quest_instances",
+                "party_quest_objectives",
+                "party_quest_members",
+                "party_quest_progress_events",
             }.issubset(tables)
         )
 
@@ -211,6 +215,22 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(client.get(f"/api/v1/characters/{cid}").json["character"], character)
         with closing(main.connect_db()) as connection:
             self.assertEqual(connection.execute("SELECT version FROM schema_migrations WHERE version='012'").fetchone()[0], "012")
+            self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_013_upgrades_existing_party_database_without_changing_character_state(self):
+        with patch.object(migrations, "MIGRATION_MODULES", migrations.MIGRATION_MODULES[:12]):
+            main.init_db()
+        client = main.app.test_client()
+        client.post("/api/v1/auth/register", json={"username": "party_quest_upgrade", "password": "test-pass"})
+        character = client.post("/api/v1/characters", json=valid_payload()).json["character"]
+        cid = character["id"]
+        state_before = client.get(f"/api/v1/game/{cid}/state").json
+        main.init_db()
+        main.init_db()
+        self.assertEqual(client.get(f"/api/v1/game/{cid}/party").json["party_quests"], [])
+        self.assertEqual(client.get(f"/api/v1/game/{cid}/state").json, state_before)
+        with closing(main.connect_db()) as connection:
+            self.assertEqual(connection.execute("SELECT version FROM schema_migrations WHERE version='013'").fetchone()[0], "013")
             self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
 
 

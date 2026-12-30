@@ -11,16 +11,27 @@ try:
     from .db import utc_now
     from .game_errors import GameActionError
     from .game_state import load_owned_character
+    from .party_quest_service import (
+        cancel_party_quest, has_active_party_quest,
+        mark_party_quest_member_left, party_quest_view, start_party_quest,
+        startable_party_quests,
+    )
 except ImportError:
     from db import utc_now
     from game_errors import GameActionError
     from game_state import load_owned_character
+    from party_quest_service import (
+        cancel_party_quest, has_active_party_quest,
+        mark_party_quest_member_left, party_quest_view, start_party_quest,
+        startable_party_quests,
+    )
 
 
 MAX_PARTY_MEMBERS = 4
 PARTY_ACTIONS = {
     "party.create", "party.invite", "party.apply",
     "party.request.accept", "party.request.reject", "party.leave",
+    "party.quest.start", "party.quest.cancel",
 }
 
 
@@ -61,6 +72,8 @@ def _validate_payload(action: str, payload: dict) -> None:
         "party.request.accept": {"request_id"},
         "party.request.reject": {"request_id"},
         "party.leave": set(),
+        "party.quest.start": {"quest_id", "quest_version"},
+        "party.quest.cancel": {"party_quest_id"},
     }[action]
     unknown = sorted(set(payload) - allowed)
     missing = sorted(allowed - set(payload))
@@ -68,8 +81,9 @@ def _validate_payload(action: str, payload: dict) -> None:
     fields.extend({"field": f"payload.{key}", "message": "必须提供此字段"} for key in missing)
     for key in allowed.intersection(payload):
         value = payload[key]
-        if not isinstance(value, str) or not value.strip() or len(value) > 128:
-            fields.append({"field": f"payload.{key}", "message": "必须是 1 到 128 字符的字符串"})
+        maximum = 256 if key == "quest_version" else 128
+        if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+            fields.append({"field": f"payload.{key}", "message": f"必须是 1 到 {maximum} 字符的字符串"})
     if fields:
         raise GameActionError("VALIDATION_FAILED", "组队动作参数无效", 422, fields)
 
@@ -101,6 +115,14 @@ def _require_membership(connection: sqlite3.Connection, character_id: str):
 def _require_no_membership(connection: sqlite3.Connection, character_id: str) -> None:
     if _membership(connection, character_id) is not None:
         _fail("PARTY_ALREADY_JOINED", "当前角色已经在一支队伍中")
+    if has_active_party_quest(connection, character_id):
+        _fail("PARTY_QUEST_IN_PROGRESS", "当前角色仍在进行组队任务，不能加入新队伍")
+
+
+def _party_has_active_quest(connection: sqlite3.Connection, party_id: str) -> bool:
+    return connection.execute("""
+        SELECT 1 FROM party_quest_instances WHERE party_id = ? AND status = 'active'
+    """, (party_id,)).fetchone() is not None
 
 
 def _require_captain(membership) -> None:
@@ -196,12 +218,32 @@ def _execute_action(
         _record_event(connection, party_id, "party.created", character_id, character_id)
         return {"party_id": party_id, "party_version": 1, "member_count": 1, "status": "active"}
 
+    if action == "party.quest.start":
+        membership = _require_membership(connection, character_id)
+        _check_version(expected_version, membership["version"])
+        _require_captain(membership)
+        result = start_party_quest(connection, membership["id"], character_id, payload, utc_now())
+        return result
+
+    if action == "party.quest.cancel":
+        membership = _require_membership(connection, character_id)
+        _check_version(expected_version, membership["version"])
+        _require_captain(membership)
+        quest_id = cancel_party_quest(connection, membership["id"], payload["party_quest_id"], utc_now())
+        version = _bump_party(connection, membership["id"])
+        _record_event(connection, membership["id"], "party.quest_cancelled", character_id, None,
+                      {"party_quest_id": quest_id})
+        return {"party_id": membership["id"], "party_quest_id": quest_id,
+                "party_version": version, "status": "cancelled"}
+
     if action == "party.apply":
         _require_no_membership(connection, character_id)
         party = _party(connection, payload["party_id"])
         if party is None or party["status"] != "active":
             _fail("PARTY_NOT_FOUND", "队伍不存在或已解散", 404)
         _check_version(expected_version, party["version"])
+        if _party_has_active_quest(connection, party["id"]):
+            _fail("PARTY_QUEST_IN_PROGRESS", "任务开始后不能加入队伍")
         _require_space(connection, party["id"])
         pending = connection.execute("""
             SELECT id FROM party_requests WHERE party_id = ? AND status = 'pending'
@@ -228,6 +270,8 @@ def _execute_action(
         _check_version(expected_version, membership["version"])
         if action == "party.invite":
             _require_captain(membership)
+            if _party_has_active_quest(connection, membership["id"]):
+                _fail("PARTY_QUEST_IN_PROGRESS", "任务开始后不能邀请队员")
             target_id = payload["target_character_id"]
             target = connection.execute("SELECT id FROM characters WHERE id = ?", (target_id,)).fetchone()
             if target is None:
@@ -237,6 +281,8 @@ def _execute_action(
             _require_space(connection, membership["id"])
             if _membership(connection, target_id):
                 _fail("PARTY_ALREADY_JOINED", "目标角色已经加入一支队伍")
+            if has_active_party_quest(connection, target_id):
+                _fail("PARTY_QUEST_IN_PROGRESS", "目标角色仍在进行组队任务")
             pending = connection.execute("""
                 SELECT id FROM party_requests WHERE party_id = ? AND status = 'pending'
                   AND ((request_type = 'invitation' AND target_character_id = ?)
@@ -257,6 +303,7 @@ def _execute_action(
             return {"party_id": membership["id"], "party_version": version,
                     "request_id": request_id, "status": "pending"}
 
+        mark_party_quest_member_left(connection, character_id, utc_now())
         if membership["role"] == "captain":
             now = utc_now()
             connection.execute("""
@@ -298,6 +345,11 @@ def _execute_action(
         joiner_id = request["requester_character_id"]
         membership = _require_membership(connection, character_id)
         _require_captain(membership)
+
+    if action == "party.request.accept" and _party_has_active_quest(connection, request["party_id"]):
+        _fail("PARTY_QUEST_IN_PROGRESS", "任务开始后不能加入队伍")
+    if action == "party.request.accept" and has_active_party_quest(connection, joiner_id):
+        _fail("PARTY_QUEST_IN_PROGRESS", "该角色仍在进行组队任务")
 
     if action == "party.request.reject":
         now = utc_now()
@@ -426,7 +478,12 @@ def party_view(connection: sqlite3.Connection, character_id: str) -> dict:
         "target_character_id": row["target_character_id"], "target_name": row["target_name"],
         "party_version": row["party_version"], "created_at": row["created_at"],
     } for row in sent]
-    return {"party": party_result, "requests": pending, "outgoing_requests": outgoing}
+    available = []
+    if membership and membership["role"] == "captain":
+        available = startable_party_quests(connection, membership["id"])
+    return {"party": party_result, "requests": pending, "outgoing_requests": outgoing,
+            "party_quests": party_quest_view(connection, character_id),
+            "available_party_quests": available}
 
 
 def party_preview(connection: sqlite3.Connection, party_id: str) -> dict:
@@ -442,4 +499,5 @@ def party_preview(connection: sqlite3.Connection, party_id: str) -> dict:
         "id": row["id"], "version": row["version"],
         "captain_name": row["captain_name"], "member_count": row["member_count"],
         "member_limit": MAX_PARTY_MEMBERS,
+        "joining_locked": _party_has_active_quest(connection, party_id),
     }
