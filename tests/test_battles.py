@@ -100,6 +100,82 @@ class BattleTest(unittest.TestCase):
         catalog.BATTLE_ENCOUNTERS.clear()
         self.assertEqual(self.battle(), {"state_version": 1, "battle": None, "encounters": []})
 
+    def test_report_is_owner_scoped_read_only_and_contains_persisted_action_details(self):
+        self.start()
+        attack = self.action(
+            "battle.attack", 2, {"battle_id": "1", "battle_version": 1}, "report-attack",
+            random=iter((0.95, 0.5, 0.0)).__next__,
+        )
+        self.assertEqual(attack.status_code, 200, attack.json)
+        before = {
+            table: self.rows(f"SELECT * FROM {table}")
+            for table in ("game_states", "battle_sessions", "battle_participants", "battle_events",
+                          "game_logs", "game_action_requests")
+        }
+        response = self.client.get(self.url + "/battle/1/report?limit=1")
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertTrue(response.cache_control.no_store)
+        self.assertEqual(response.json["state_version"], 3)
+        self.assertEqual(response.json["battle_id"], "1")
+        self.assertEqual(response.json["next_cursor"], "2")
+        event = response.json["events"][0]
+        self.assertEqual((event["version"], event["action"]), (2, "battle.attack"))
+        self.assertEqual([(strike["actor"], strike["hit"], strike["damage"])
+                          for strike in event["detail"]["strikes"]],
+                         [("player", True, 4), ("npc", False, 0)])
+        self.assertNotIn("action_event_id", event)
+        self.assertEqual(before, {
+            table: self.rows(f"SELECT * FROM {table}")
+            for table in before
+        })
+
+        other = main.app.test_client()
+        self.assertEqual(other.get(self.url + "/battle/1/report").status_code, 401)
+        other.post("/api/v1/auth/register", json={"username": "report_other", "password": "test-pass"})
+        self.assertEqual(other.get(self.url + "/battle/1/report").status_code, 404)
+        second = self.client.post("/api/v1/characters", json=valid_payload())
+        self.assertEqual(second.status_code, 201, second.json)
+        second_url = "/api/v1/game/" + second.json["character"]["id"]
+        self.assertEqual(self.client.get(second_url + "/battle/1/report").status_code, 404)
+        self.assertEqual(self.client.get(self.url + "/battle/999/report").status_code, 404)
+
+    def test_report_rejects_invalid_battle_ids_parameters_and_stale_cursors(self):
+        self.start()
+        for path in (
+            "/battle/0/report", "/battle/01/report", "/battle/not-a-number/report",
+            "/battle/1/report?limit=0", "/battle/1/report?limit=101",
+            "/battle/1/report?limit=1&limit=2", "/battle/1/report?before=",
+            "/battle/1/report?before=0", "/battle/1/report?before=99",
+            "/battle/1/report?after=1", "/battle/1/report?before=1&before=1",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(self.url + path)
+                self.assertEqual(response.status_code, 422, response.json)
+                self.assertEqual(response.json["error"]["code"], "VALIDATION_FAILED")
+
+    def test_report_paging_stays_stable_when_newer_events_are_appended(self):
+        self.start()
+        for index, (state_version, battle_version) in enumerate(((2, 1), (3, 2), (4, 3)), start=1):
+            response = self.action(
+                "battle.attack", state_version,
+                {"battle_id": "1", "battle_version": battle_version}, f"page-miss-{index}",
+                random=iter((0.0, 0.0)).__next__,
+            )
+            self.assertEqual(response.status_code, 200, response.json)
+            self.assertEqual(response.json["result"]["status"], "active")
+
+        first = self.client.get(self.url + "/battle/1/report?limit=2")
+        self.assertEqual([event["version"] for event in first.json["events"]], [4, 3])
+        self.assertEqual(first.json["next_cursor"], "3")
+        newer = self.action(
+            "battle.attack", 5, {"battle_id": "1", "battle_version": 4}, "page-miss-4",
+            random=iter((0.0, 0.0)).__next__,
+        )
+        self.assertEqual(newer.status_code, 200, newer.json)
+        last = self.client.get(self.url + "/battle/1/report?limit=2&before=3")
+        self.assertEqual([event["version"] for event in last.json["events"]], [2, 1])
+        self.assertIsNone(last.json["next_cursor"])
+
     def test_start_freezes_definition_and_requires_current_location_and_hp(self):
         started = self.start()
         self.assertEqual(started.status_code, 200, started.json)

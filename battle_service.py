@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import secrets
 
 try:
@@ -86,6 +87,48 @@ def battle_view(connection, character_id, location_id):
             elif rule["location_id"] == location_id:
                 encounters.append(_preview(key, rule))
     return {"battle": battle, "encounters": encounters}
+
+
+def battle_report_page(connection, character_id, battle_id, before, limit):
+    """Read immutable battle events in descending version order."""
+    if (not isinstance(battle_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", battle_id, re.ASCII)
+            or int(battle_id) > 2**63 - 1):
+        raise GameActionError("VALIDATION_FAILED", "战斗编号无效", 422)
+    numeric_battle_id = int(battle_id)
+    if before is not None:
+        if (not isinstance(before, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", before, re.ASCII)
+                or int(before) > MAX_JS_SAFE_INTEGER):
+            raise GameActionError("VALIDATION_FAILED", "战报游标无效", 422)
+        anchor = int(before)
+
+    exists = connection.execute(
+        "SELECT 1 FROM battle_sessions WHERE id = ? AND character_id = ?",
+        (numeric_battle_id, character_id),
+    ).fetchone()
+    if not exists:
+        raise GameActionError("BATTLE_NOT_FOUND", "战斗不存在", 404)
+    if before is not None and not connection.execute(
+        "SELECT 1 FROM battle_events WHERE battle_id = ? AND version = ?",
+        (numeric_battle_id, anchor),
+    ).fetchone():
+        raise GameActionError("VALIDATION_FAILED", "战报游标已失效，请重新读取", 422)
+
+    cursor = "AND version < ?" if before is not None else ""
+    parameters = (numeric_battle_id, anchor, limit + 1) if before is not None else (numeric_battle_id, limit + 1)
+    rows = connection.execute(f"""
+        SELECT version, action, detail_json, created_at FROM battle_events
+        WHERE battle_id = ? {cursor} ORDER BY version DESC LIMIT ?
+    """, parameters).fetchall()
+    page = rows[:limit]
+    return {
+        "battle_id": str(numeric_battle_id),
+        "events": [
+            {"version": row["version"], "action": row["action"],
+             "detail": json.loads(row["detail_json"]), "created_at": row["created_at"]}
+            for row in page
+        ],
+        "next_cursor": str(page[-1]["version"]) if len(rows) > limit else None,
+    }
 
 
 def _start(connection, character, state, payload, now):
