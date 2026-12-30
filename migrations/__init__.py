@@ -17,6 +17,7 @@ MIGRATION_MODULES = (
     "migrations.007_inventory_grant_events",
     "migrations.008_equipment_and_economy",
     "migrations.009_exploration_quests",
+    "migrations.010_mail",
 )
 
 

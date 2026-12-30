@@ -22,6 +22,7 @@ try:
     )
     from .http_utils import error_response
     from .quest_service import quest_list
+    from .mail_service import inbox_page
 except ImportError:
     from auth import login_required
     from csrf import csrf_is_valid, csrf_token
@@ -37,6 +38,7 @@ except ImportError:
     )
     from http_utils import error_response
     from quest_service import quest_list
+    from mail_service import inbox_page
 
 
 game_api_bp = Blueprint("game_api", __name__)
@@ -65,6 +67,27 @@ def get_economy(character_id: str):
         ).fetchone()
         catalog = economy_catalog(connection, character, state["current_location_id"] if state else "camp")
         return jsonify({"state_version": state["state_version"] if state else 1, **catalog})
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/mail")
+@login_required
+def get_mail(character_id: str):
+    if any(key not in ("before", "limit") or len(values) != 1 for key, values in request.args.lists()):
+        return error_response("VALIDATION_FAILED", "邮箱只接受单个 before 和 limit 参数", 422)
+    limit = request.args.get("limit", "20")
+    if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
+        return error_response("VALIDATION_FAILED", "邮件分页数量必须为 1 到 100 之间的整数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        owner = connection.execute("""
+            SELECT COALESCE(s.state_version, 1) AS version FROM characters c
+            LEFT JOIN game_states s ON s.character_id = c.id
+            WHERE c.id = ? AND c.owner_id = ?
+        """, (character_id, session["user_id"])).fetchone()
+        if owner is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        page = inbox_page(connection, character_id, request.args.get("before"), int(limit))
+    return jsonify({"state_version": owner["version"], **page})
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/quests")

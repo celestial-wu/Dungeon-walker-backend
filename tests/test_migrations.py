@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import main
 import migrations
+import game_catalog
 from currency_service import apply_currency_delta
 from inventory_service import grant_inventory_item
 from tests.test_game_actions import valid_payload
@@ -42,7 +43,7 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008", "009"])
+        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010"])
         self.assertTrue(
             {
                 "users",
@@ -58,6 +59,8 @@ class MigrationTest(unittest.TestCase):
                 "quest_instances",
                 "quest_objectives",
                 "quest_progress_events",
+                "mail_messages",
+                "mail_items",
             }.issubset(tables)
         )
 
@@ -113,6 +116,34 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(client.get(url + "/quests").json, {"state_version": 2, "quests": []})
         with closing(main.connect_db()) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM currency_ledger").fetchone()[0], 1)
+            self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
+
+    def test_010_preserves_existing_quest_without_delivering_initial_mail_again(self):
+        from tests import mail_fixture, quest_fixture
+
+        with patch.object(migrations, "MIGRATION_MODULES", migrations.MIGRATION_MODULES[:9]):
+            main.init_db()
+        client = main.app.test_client()
+        client.post("/api/v1/auth/register", json={"username": "mail_upgrade", "password": "test-pass"})
+        cid = client.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        url = f"/api/v1/game/{cid}"
+        with patch.dict(game_catalog.QUEST_DEFINITIONS, quest_fixture.QUEST_DEFINITIONS, clear=True):
+            token = client.get(url + "/state").json["csrf_token"]
+            quest = client.get(url + "/quests").json["quests"][0]
+            receipt = client.post(url + "/actions", json={
+                "action": "quest.accept", "expected_state_version": 1,
+                "payload": {key: quest[key] for key in ("quest_id", "quest_version")},
+            }, headers={"X-CSRF-Token": token, "Idempotency-Key": "before-mail"})
+            self.assertEqual(receipt.status_code, 200, receipt.json)
+        before = client.get(url + "/state").json, client.get(url + "/quests").json
+        with patch.dict(game_catalog.INITIAL_MAIL, mail_fixture.INITIAL_MAIL):
+            main.init_db()
+            main.init_db()
+            self.assertEqual((client.get(url + "/state").json, client.get(url + "/quests").json), before)
+            self.assertEqual(client.get(url + "/mail").json, {
+                "state_version": 2, "unread_count": 0, "messages": [], "next_cursor": None,
+            })
+        with closing(main.connect_db()) as connection:
             self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_reinitialization_does_not_duplicate_migration_records(self):

@@ -37,6 +37,7 @@ try:
     from .inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from .progression_service import award_experience
     from .quest_service import execute_quest, record_exploration
+    from .mail_service import execute_mail
 except ImportError:
     from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
@@ -64,6 +65,7 @@ except ImportError:
     from inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from progression_service import award_experience
     from quest_service import execute_quest, record_exploration
+    from mail_service import execute_mail
 
 
 def request_hash(payload: dict) -> str:
@@ -915,6 +917,8 @@ def execute_action(
             result = _execute_travel(connection, character, state, action_payload, event_id)
         elif action in ("quest.accept", "quest.claim"):
             result = execute_quest(connection, character, state, action, action_payload, event_id)
+        elif action in ("mail.read", "mail.claim"):
+            result = execute_mail(connection, character_id, action, action_payload, event_id)
         elif action == "exploration.start":
             result = _execute_exploration(connection, character, state, action_payload, event_id, random_source)
         else:

@@ -45,6 +45,8 @@ REQUIRED_TABLES = {
     "quest_instances",
     "quest_objectives",
     "quest_progress_events",
+    "mail_messages",
+    "mail_items",
 }
 
 

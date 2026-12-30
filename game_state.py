@@ -10,11 +10,13 @@ try:
     from .economy_service import grant_initial_assets
     from .equipment_service import equipment_rule
     from .game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
+    from .mail_service import deliver_initial_mail
 except ImportError:
     from db import utc_now
     from economy_service import grant_initial_assets
     from equipment_service import equipment_rule
     from game_catalog import ITEM_CATALOG, ITEM_CATALOG_VERSION, TRAVEL_LOCATIONS, item_heal_hp
+    from mail_service import deliver_initial_mail
 
 
 MAX_JS_SAFE_INTEGER = 2**53 - 1
@@ -42,6 +44,7 @@ def ensure_game_state(connection: sqlite3.Connection, character) -> sqlite3.Row:
     )
     if inserted.rowcount:
         grant_initial_assets(connection, character["id"])
+        deliver_initial_mail(connection, character["id"])
     return connection.execute(
         "SELECT * FROM game_states WHERE character_id = ?",
         (character["id"],),
