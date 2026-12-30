@@ -36,6 +36,7 @@ try:
     from .economy_service import CATALOGS, execute_economy
     from .inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from .progression_service import award_experience
+    from .quest_service import execute_quest, record_exploration
 except ImportError:
     from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
@@ -62,6 +63,7 @@ except ImportError:
     from economy_service import CATALOGS, execute_economy
     from inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
     from progression_service import award_experience
+    from quest_service import execute_quest, record_exploration
 
 
 def request_hash(payload: dict) -> str:
@@ -804,6 +806,12 @@ def _execute_exploration(
         result["currency_reward"] = currency_reward
         amount_text = currency_reward.get("delta_copper_text", str(currency_reward["delta_copper"]))
         result["message"] += f" 获得铜币 × {amount_text}。"
+    progress = record_exploration(connection, character["id"], location_id, event_id)
+    if progress:
+        result["quest_progress"] = progress
+        for update in progress:
+            status = "已完成，可领取奖励" if update["completed"] else f"探索进度 {update['progress']}/{update['required']}"
+            result["message"] += f" 「{update['title']}」{status}。"
     return result
 
 
@@ -905,6 +913,8 @@ def execute_action(
             result = _execute_rest(connection, state, action_payload)
         elif action == "travel.move":
             result = _execute_travel(connection, character, state, action_payload, event_id)
+        elif action in ("quest.accept", "quest.claim"):
+            result = execute_quest(connection, character, state, action, action_payload, event_id)
         elif action == "exploration.start":
             result = _execute_exploration(connection, character, state, action_payload, event_id, random_source)
         else:

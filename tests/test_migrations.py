@@ -42,7 +42,7 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008"])
+        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008", "009"])
         self.assertTrue(
             {
                 "users",
@@ -55,6 +55,9 @@ class MigrationTest(unittest.TestCase):
                 "character_equipment",
                 "shop_purchases",
                 "wallet_denominations",
+                "quest_instances",
+                "quest_objectives",
+                "quest_progress_events",
             }.issubset(tables)
         )
 
@@ -85,6 +88,32 @@ class MigrationTest(unittest.TestCase):
         with closing(main.connect_db()) as connection:
             self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_009_preserves_008_state_ledger_and_action_replay(self):
+        with patch.object(migrations, "MIGRATION_MODULES", migrations.MIGRATION_MODULES[:8]):
+            main.init_db()
+        client = main.app.test_client()
+        registered = client.post("/api/v1/auth/register", json={"username": "quest_upgrade", "password": "test-pass"})
+        self.assertEqual(registered.status_code, 201, registered.json)
+        cid = client.post("/api/v1/characters", json=valid_payload()).json["character"]["id"]
+        url = f"/api/v1/game/{cid}"
+        token = client.get(url + "/state").json["csrf_token"]
+        with closing(main.connect_db()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            apply_currency_delta(connection, cid, 21, "old.credit", "old-credit")
+        body = {"action": "tactic.set", "payload": {"tactic_id": "careful"}, "expected_state_version": 1}
+        headers = {"X-CSRF-Token": token, "Idempotency-Key": "before-upgrade"}
+        receipt = client.post(url + "/actions", json=body, headers=headers)
+        self.assertEqual(receipt.status_code, 200)
+        before = client.get(url + "/state").json
+        main.init_db()
+        main.init_db()
+        self.assertEqual(client.post(url + "/actions", json=body, headers=headers).json, receipt.json)
+        self.assertEqual(client.get(url + "/state").json, before)
+        self.assertEqual(client.get(url + "/quests").json, {"state_version": 2, "quests": []})
+        with closing(main.connect_db()) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM currency_ledger").fetchone()[0], 1)
+            self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_reinitialization_does_not_duplicate_migration_records(self):
         main.init_db()

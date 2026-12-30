@@ -209,8 +209,9 @@
 ### 6.3 后续表
 
 - `character_exploration`：角色与地点的进度、访问时间、解锁状态，唯一 `(character_id, location_id)`。
-- `quest_instances`：角色任务状态、接受和完成时间、领奖时间、定义版本。
-- `quest_objectives`：目标进度，每个 objective 有稳定 ID 和所需数量。
+- `quest_instances` 由迁移 009 创建，保存角色接取时的任务版本、标题、描述、奖励、状态、各阶段时间及领取事件 ID。
+- `quest_objectives` 保存每个任务目标的稳定 ID、目标地点、所需次数和实际进度。
+- `quest_progress_events` 以角色、任务、目标和探索事件 ID 的组合为主键，记录各次有效推进。
 - `rest_sessions`、`earning_sessions`、`craft_sessions`：仅在玩法需要异步计时、跨请求进行时建立。纯即时动作不必预建 session 表。
 - `mail_messages`：收件人、类型、标题、正文/模板参数、已读和删除状态、附件领取状态。
 - `faction_reputation`、`board_posts`、`parties`、`party_members`、`battles`、`arena_matches`：按阶段添加，不在 P0 一次性建空壳。
@@ -250,8 +251,7 @@
     "currency": {"copper_total": 430, "gold": 4, "silver": 3, "copper": 0},
     "location": {"id": "camp", "name": "冒险者营地"},
     "time_of_day": "night",
-    "inventory": [],
-    "quests": []
+    "inventory": []
   },
   "logs": [],
   "next_log_cursor": 0
@@ -297,6 +297,16 @@
 - 仅角色主人可读，不接受查询参数。返回 `state_version` 和当前起点有直达路线的 `routes`，不包含起点自身。查询不创建冒险状态、钱包或发放初始资产。
 - 每条路线包含 `from_location_id`、`destination_id`、`destination_name`、`region`、`minimum_level`、`travel_minutes`、`cost_copper`、`arrival_time_of_day` 和 `travel_version`。等级或余额不足的路线仍可查看。旅费超出 JavaScript 安全整数范围时，路线、结算结果和日志明细另附 `cost_copper_text`。
 
+#### 探索任务
+
+`GET /api/v1/game/<character_id>/quests`
+
+- 仅角色主人可读，不接受查询参数。返回 `state_version` 和 `quests`。查询使用同一读事务，不创建冒险状态或钱包。任务页按需查询，避免每次同步冒险状态都传输任务历史。
+- 每项包含 `quest_id`、`definition_version`、`title`、`description`、`status`、`objectives` 和 `reward_copper`。每个目标包含 `objective_id`、`location_id`、`location_name`、`required` 和 `progress`。大额铜币另附精确的 `reward_copper_text`。
+- 当前地点和等级满足条件的可接任务额外返回 `location_id`、`minimum_level` 和 `quest_version`。已接任务跨地点可见，按接取时的内容显示。
+- `quest.accept` 只接受 `quest_id` 和 `quest_version`。服务端检查当前地点和等级，并核对目录内容。条件变化返回 409 `QUEST_CHANGED`，页面刷新后需重新确认。已下架任务不能新接取。
+- `quest.claim` 只接受 `quest_id`。服务端从角色自己的已完成实例读取奖励。未完成、未接取或已经领取时返回 409 `ACTION_NOT_ALLOWED`。
+
 ### 8.3 动作入口
 
 `POST /api/v1/game/<character_id>/actions`
@@ -317,7 +327,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - `rest.start`，payload 含 `kind: short|long` 和可选休息地点 ID
 - `travel.move`，页面提交 `destination_id` 和所选路线的 `travel_version`
 - 阶段 2 增加 `inventory.move`、`inventory.use`、`inventory.drop`、`inventory.sort`、`equipment.equip`、`equipment.unequip`、`shop.buy`、`bank.deposit`、`bank.withdraw`、`income.start`、`craft.start`、`currency.exchange`
-- 阶段 3 增加 `quest.accept`、`quest.claim`、`mail.read`、`mail.claim` 等
+- 阶段 3 已接入 `quest.accept`、`quest.claim`。邮件动作待实现。
 
 成功响应返回动作结果、最新状态版本、必要的状态变化和日志。错误响应返回稳定错误码。不要要求客户端发送一份完整状态对象回写。
 
@@ -425,6 +435,10 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 任务定义包含稳定 ID、内容版本、接取条件、目标列表、奖励定义、失败/过期规则。实例状态建议为 `available`、`active`、`complete`、`claimed`、`failed`。探索、战斗和物品动作发出领域事件，任务服务订阅/处理这些事件并递增目标进度。领奖条件在服务器判定，奖励与 `claimed` 状态同事务，唯一约束 `(character_id, quest_id, reward_version)`。
 
 任务物品触发可作为后续扩展。需定义物品是消耗、保留还是仅要求持有。
+
+首版支持指定地点的探索次数目标和一次性铜币奖励。状态依次为 `available → active → complete → claimed`。可接取状态由目录与角色条件计算。接取时保存任务定义版本、文案、目标和奖励，后续任务目录改版或下架不改变这些内容。每个角色对同一任务 ID 只保留一份实例，目录升级不会产生新的领奖资格。
+
+仅接取后在目标地点成功结算的 `exploration.start` 推进进度。同次探索可推进多个匹配目标，每个目标最多增加一次，达到所需次数后停止。全部目标达标才可领取。进度与探索结算共用一次状态版本更新，日志明细在有进展时附带 `quest_progress`。领取动作将实例更新、钱包入账、账本、日志及幂等响应放在同一事务中，`claim_event_id` 对应账本和日志事件。接取和领奖均不推进时段。
 
 ### 9.9 日志、邮件、公告板和组织
 
@@ -816,6 +830,34 @@ TRAVEL_RULES.update(cost_copper=7, advance_time=True)
 ### 阶段 3：任务和内容
 
 交付：有版本的任务定义、实例、目标进度事件、奖励领取、邮件、公告板或组织中经确认的一个首批子模块。建议优先任务，再邮件。
+
+- [x] **指定地点探索任务**。支持按地点和等级接取、累计探索进度、查看已完成任务、一次性领取铜币奖励。接取后沿用原版本的任务条件。
+- [ ] 邮件读取和附件领取。
+- [ ] 首批正式任务内容、失败与过期、放弃与重接、物品目标及其他奖励规则待确认。
+
+#### 本次验证 · 指定地点探索任务
+
+2026-12-29 逻辑测试通过，等待用户验证。迁移 `009_exploration_quests` 仅新增任务相关表与索引。升级前备份 SQLite 文件，应用下次初始化时由 `init_db()` 自动迁移。已用临时库验证从 008 升级和重复初始化，原角色、钱包、日志和幂等记录保持一致。未启动服务，未改动实际存档。
+
+在后端目录运行任务测试。专项测试自行隔离数据库，包含任务条件、同一角色并发领奖、事件去重、跨角色隔离、目录变更、余额溢出及事务回滚。
+
+```powershell
+.\venv\Scripts\python.exe -B -m unittest tests.test_quests -v
+```
+
+正式目录 `QUEST_DEFINITIONS` 默认留空。页面验收请使用独立测试库，在 `game_catalog.py` 末尾临时加入以下两行，验收后移除。
+
+```python
+from tests import quest_fixture
+QUEST_DEFINITIONS.update(quest_fixture.QUEST_DEFINITIONS)
+```
+
+1. 使用在冒险者营地的 1 级新角色打开“任务”。“河谷勘察”要求在寇托斯河谷探索 2 次，奖励 15 铜币。取消接取后任务仍在“可接取”组。
+2. 确认接取。任务移入“进行中”，进度为 0 / 2。在营地探索不会计数。点击“查看路线”，前往寇托斯河谷。仅抵达也不会增加进度。
+3. 从任务页点击“去探索”，再点击“开始探索”。第一次结算后进度为 1 / 2，刷新或重新登录后保留。第二次结算后任务移入“待领奖”，此时奖励还未入账。
+4. 取消领取并核对余额，再确认领取。余额应增加 15 铜币，任务移入“已领取”。刷新后不再显示领取按钮，日志仅有一次领奖记录。
+
+后端全量 196 项测试通过，其中任务专项 10 项、迁移 4 项。离线页面另验证了任务下架后继续结算、旧确认失效、查询失败后刷新、领奖响应丢失后重试，以及 320 像素宽度下的大额奖励显示。
 
 验收：
 

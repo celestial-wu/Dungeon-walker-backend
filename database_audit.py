@@ -42,6 +42,9 @@ REQUIRED_TABLES = {
     "character_equipment",
     "shop_purchases",
     "wallet_denominations",
+    "quest_instances",
+    "quest_objectives",
+    "quest_progress_events",
 }
 
 

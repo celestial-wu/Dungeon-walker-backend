@@ -133,3 +133,6 @@ SHOP_OFFERS: dict[str, dict] = {}
 CRAFT_RECIPES: dict[str, dict] = {}
 INCOME_ACTIVITIES: dict[str, dict] = {}
 EXCHANGE_RATES: dict[str, int] = {}
+
+# One-time exploration quests. Only test fixtures supply content until rules are approved.
+QUEST_DEFINITIONS: dict[str, dict] = {}

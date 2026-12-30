@@ -21,6 +21,7 @@ try:
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
     from .http_utils import error_response
+    from .quest_service import quest_list
 except ImportError:
     from auth import login_required
     from csrf import csrf_is_valid, csrf_token
@@ -35,6 +36,7 @@ except ImportError:
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
     from http_utils import error_response
+    from quest_service import quest_list
 
 
 game_api_bp = Blueprint("game_api", __name__)
@@ -63,6 +65,24 @@ def get_economy(character_id: str):
         ).fetchone()
         catalog = economy_catalog(connection, character, state["current_location_id"] if state else "camp")
         return jsonify({"state_version": state["state_version"] if state else 1, **catalog})
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/quests")
+@login_required
+def get_quests(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "任务列表不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if not character:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        state = connection.execute(
+            "SELECT state_version, current_location_id FROM game_states WHERE character_id = ?",
+            (character_id,),
+        ).fetchone()
+        quests = quest_list(connection, character, state["current_location_id"] if state else "camp")
+        return jsonify({"state_version": state["state_version"] if state else 1, "quests": quests})
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/travel")
