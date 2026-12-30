@@ -1,0 +1,221 @@
+"""One player, one NPC. Each action runs in the game action transaction."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import secrets
+
+try:
+    from .db import utc_now
+    from .game_catalog import BATTLE_ENCOUNTERS, TRAVEL_LOCATIONS
+    from .game_errors import GameActionError, validate_intent
+    from .game_state import MAX_JS_SAFE_INTEGER
+except ImportError:
+    from db import utc_now
+    from game_catalog import BATTLE_ENCOUNTERS, TRAVEL_LOCATIONS
+    from game_errors import GameActionError, validate_intent
+    from game_state import MAX_JS_SAFE_INTEGER
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= 128
+
+
+def _valid_rule(key, rule):
+    if not _text(key) or not isinstance(rule, dict) or set(rule) != {
+        "ruleset", "location_id", "name", "hp", "armor_class", "attack_bonus", "damage_die",
+        "damage_type", "resistances", "player_ability", "player_damage_die", "player_damage_type",
+    }:
+        return False
+    return (
+        rule["ruleset"] == "basic-v1"
+        and all(_text(rule[field]) for field in ("name", "location_id", "damage_type", "player_damage_type"))
+        and rule["location_id"] in TRAVEL_LOCATIONS
+        and rule["player_ability"] in ("str", "dex", "con", "int", "wis", "cha")
+        and type(rule["hp"]) is int and 1 <= rule["hp"] <= MAX_JS_SAFE_INTEGER
+        and type(rule["armor_class"]) is int and 1 <= rule["armor_class"] <= MAX_JS_SAFE_INTEGER
+        and type(rule["attack_bonus"]) is int and abs(rule["attack_bonus"]) <= MAX_JS_SAFE_INTEGER - 20
+        and all(type(rule[key]) is int and 2 <= rule[key] <= 100 for key in ("damage_die", "player_damage_die"))
+        and isinstance(rule["resistances"], list) and all(_text(item) for item in rule["resistances"])
+    )
+
+
+def _preview(key, rule):
+    version = hashlib.sha256(json.dumps(rule, sort_keys=True).encode()).hexdigest()
+    return {
+        "encounter_id": key, "encounter_version": version, "name": rule["name"],
+        "hp": rule["hp"], "armor_class": rule["armor_class"],
+        "damage_die": rule["damage_die"], "damage_type": rule["damage_type"],
+        "player_damage_die": rule["player_damage_die"], "player_damage_type": rule["player_damage_type"],
+    }
+
+
+def _participants(connection, battle_id):
+    rows = connection.execute("""
+        SELECT role, name, hp_current, hp_maximum, hp_temporary, armor_class, attack_bonus,
+               damage_die, damage_type, resistant
+        FROM battle_participants WHERE battle_id = ?
+    """, (battle_id,))
+    return {row["role"]: dict(row) for row in rows}
+
+
+def battle_view(connection, character_id, location_id):
+    """Only fetch the latest session and its last event, including after a reload."""
+    session = connection.execute("""
+        SELECT id, encounter_id, location_id, status, round_no, turn, version
+        FROM battle_sessions WHERE character_id = ? ORDER BY id DESC LIMIT 1
+    """, (character_id,)).fetchone()
+    battle = None
+    if session:
+        last = connection.execute("""
+            SELECT detail_json FROM battle_events WHERE battle_id = ? AND version = ?
+        """, (session["id"], session["version"])).fetchone()
+        battle = {
+            "battle_id": str(session["id"]), "battle_version": session["version"],
+            "encounter_id": session["encounter_id"], "location_id": session["location_id"],
+            "status": session["status"], "round": session["round_no"], "turn": session["turn"],
+            "participants": _participants(connection, session["id"]), "last_event": json.loads(last[0]),
+        }
+    encounters = []
+    if not session or session["status"] != "active":
+        for key, rule in BATTLE_ENCOUNTERS.items():
+            if not _valid_rule(key, rule):
+                logging.getLogger(__name__).error("Invalid battle encounter: %r", key)
+            elif rule["location_id"] == location_id:
+                encounters.append(_preview(key, rule))
+    return {"battle": battle, "encounters": encounters}
+
+
+def _start(connection, character, state, payload, now):
+    validate_intent(payload, "encounter_id", "encounter_version")
+    key = payload["encounter_id"]
+    if key not in BATTLE_ENCOUNTERS:
+        raise GameActionError("CONTENT_NOT_FOUND", "该对手不存在或已下架", 404)
+    rule = BATTLE_ENCOUNTERS[key]
+    if not _valid_rule(key, rule):
+        raise GameActionError("INTERNAL_ERROR", "战斗配置异常，无法开战", 500)
+    version = _preview(key, rule)["encounter_version"]
+    if version != payload["encounter_version"]:
+        raise GameActionError("ENCOUNTER_CHANGED", "对手信息已变化，请重新确认", 409)
+    if state["current_location_id"] != rule["location_id"] or state["hp_current"] <= 0:
+        raise GameActionError("ACTION_NOT_ALLOWED", "当前地点或生命值不允许开战", 409)
+
+    # Freeze both attacks and defences. The live catalog is never consulted mid-fight.
+    derived = json.loads(character["derived_stats_json"])
+    bonus = derived["ability_modifiers"][rule["player_ability"]] + derived["proficiency_bonus"]
+    battle_id = connection.execute("""
+        INSERT INTO battle_sessions
+            (character_id, encounter_id, encounter_version, location_id, status, round_no, turn, version, created_at)
+        VALUES (?, ?, ?, ?, 'active', 1, 'player', 1, ?)
+    """, (character["id"], key, version, rule["location_id"], now)).lastrowid
+    connection.executemany("""
+        INSERT INTO battle_participants
+            (battle_id, role, name, hp_maximum, hp_current, hp_temporary, armor_class, attack_bonus,
+             damage_die, damage_type, resistant)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, [
+        (battle_id, "player", character["name"], state["hp_maximum"], state["hp_current"], state["hp_temporary"],
+         derived["armor_class"], bonus, rule["player_damage_die"], rule["player_damage_type"],
+         rule["damage_type"] in derived["resistances"]),
+        (battle_id, "npc", rule["name"], rule["hp"], rule["hp"], 0, rule["armor_class"], rule["attack_bonus"],
+         rule["damage_die"], rule["damage_type"], rule["player_damage_type"] in rule["resistances"]),
+    ])
+    return {
+        "battle_id": str(battle_id), "battle_version": 1, "round": 1, "status": "active",
+        "encounter_id": key, "strikes": [], "message": f"你与{rule['name']}开始战斗。轮到你行动。",
+    }
+
+
+def _roll(sides, random_source):
+    if random_source is None:
+        return secrets.randbelow(sides) + 1
+    value = random_source()
+    if type(value) not in (int, float) or not 0 <= value < 1:
+        raise GameActionError("INTERNAL_ERROR", "战斗掷骰失败，回合未结算", 500)
+    return int(value * sides) + 1
+
+
+def _strike(actor, target, random_source):
+    die = _roll(20, random_source)
+    total = die + actor["attack_bonus"]
+    hit = die == 20 or (die != 1 and total >= target["armor_class"])
+    raw = _roll(actor["damage_die"], random_source) if hit else 0
+    damage = raw // 2 if target["resistant"] else raw
+    absorbed = min(damage, target["hp_temporary"])
+    lost = min(damage - absorbed, target["hp_current"])
+    target["hp_temporary"] -= absorbed
+    target["hp_current"] -= lost
+    return {
+        "actor": actor["role"], "target": target["role"], "die": die, "attack_bonus": actor["attack_bonus"],
+        "total": total, "armor_class": target["armor_class"], "hit": hit,
+        "damage_die": actor["damage_die"], "damage_roll": raw, "damage_type": actor["damage_type"],
+        "resisted": bool(target["resistant"]), "damage": damage, "absorbed": absorbed,
+        "hp_lost": lost, "hp_after": target["hp_current"], "temporary_after": target["hp_temporary"],
+    }
+
+
+def _attack(connection, state, payload, now, random_source):
+    validate_intent({k: v for k, v in payload.items() if k != "battle_version"}, "battle_id")
+    version = payload.get("battle_version")
+    if type(version) is not int or not 1 <= version <= MAX_JS_SAFE_INTEGER:
+        raise GameActionError("VALIDATION_FAILED", "战斗版本必须是正整数", 422)
+    battle_id = state["active_battle_id"]
+    if battle_id is None or payload["battle_id"] != str(battle_id):
+        raise GameActionError("ACTION_NOT_ALLOWED", "该战斗未进行或已结束", 409)
+    session = connection.execute("""
+        SELECT * FROM battle_sessions WHERE id = ? AND character_id = ?
+    """, (battle_id, state["character_id"])).fetchone()
+    if (not session or session["status"] != "active" or session["turn"] != "player"
+            or session["location_id"] != state["current_location_id"] or session["version"] != version):
+        raise GameActionError("BATTLE_TURN_CONFLICT", "战斗回合已变化，请刷新后再行动", 409)
+    fighters = _participants(connection, battle_id)
+    player, npc = fighters["player"], fighters["npc"]
+    if (player["hp_current"] != state["hp_current"] or player["hp_temporary"] != state["hp_temporary"]
+            or min(player["hp_current"], npc["hp_current"]) <= 0):
+        raise GameActionError("ACTION_NOT_ALLOWED", "参战者生命状态异常，回合未结算", 409)
+
+    # The NPC response, if any, is resolved before another client can act.
+    strikes = [_strike(player, npc, random_source)]
+    if npc["hp_current"]:
+        strikes.append(_strike(npc, player, random_source))
+    status = "won" if not npc["hp_current"] else "lost" if not player["hp_current"] else "active"
+    active = status == "active"
+    connection.executemany("""
+        UPDATE battle_participants SET hp_current = ?, hp_temporary = ? WHERE battle_id = ? AND role = ?
+    """, [(row["hp_current"], row["hp_temporary"], battle_id, row["role"]) for row in fighters.values()])
+    connection.execute("""
+        UPDATE battle_sessions SET version = version + 1, round_no = round_no + ?, turn = ?, status = ?, ended_at = ?
+        WHERE id = ?
+    """, (int(active), "player" if active else None, status, None if active else now, battle_id))
+    state["hp_current"], state["hp_temporary"] = player["hp_current"], player["hp_temporary"]
+    messages = []
+    for strike in strikes:
+        name = "你" if strike["actor"] == "player" else npc["name"]
+        messages.append(f"{name}造成 {strike['damage']} 点伤害" if strike["hit"] else f"{name}未命中")
+    ending = {"won": "你获胜了。", "lost": "你已倒地，战斗结束。", "active": ""}[status]
+    return {
+        "battle_id": str(battle_id), "battle_version": version + 1, "round": session["round_no"],
+        "status": status, "strikes": strikes,
+        "message": f"第 {session['round_no']} 回合，" + "，".join(messages) + "。" + ending,
+    }
+
+
+def execute_battle(connection, character, state, action, payload, event_id, random_source):
+    now = utc_now()
+    if action == "battle.start":
+        result = _start(connection, character, state, payload, now)
+    else:
+        result = _attack(connection, state, payload, now, random_source)
+    battle_id = int(result["battle_id"])
+    connection.execute("""
+        UPDATE game_states SET active_battle_id = ?, hp_current = ?, hp_temporary = ?,
+            state_version = state_version + 1, updated_at = ? WHERE character_id = ?
+    """, (battle_id if result["status"] == "active" else None, state["hp_current"], state["hp_temporary"],
+          now, character["id"]))
+    connection.execute("""
+        INSERT INTO battle_events (battle_id, version, action_event_id, action, detail_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, (battle_id, result["battle_version"], event_id, action, json.dumps(result, ensure_ascii=False), now))
+    return result

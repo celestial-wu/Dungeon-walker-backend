@@ -203,6 +203,8 @@ def serialize_game_state(character, state: sqlite3.Row, inventory=(), currency_c
         },
         "time_of_day": state["time_of_day"],
     }
+    if "active_battle_id" in state.keys() and state["active_battle_id"] is not None:
+        snapshot["active_battle_id"] = str(state["active_battle_id"])
     if inventory is not None:
         snapshot["inventory"] = [serialize_inventory_stack(stack) for stack in inventory]
     return snapshot

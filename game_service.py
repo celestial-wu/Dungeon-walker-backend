@@ -11,6 +11,7 @@ import sqlite3
 import uuid
 
 try:
+    from .battle_service import execute_battle
     from .currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from .db import utc_now
     from .game_errors import GameActionError, validate_intent
@@ -39,6 +40,7 @@ try:
     from .quest_service import execute_quest, record_exploration
     from .mail_service import execute_mail
 except ImportError:
+    from battle_service import execute_battle
     from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
     from game_errors import GameActionError, validate_intent
@@ -842,7 +844,7 @@ def _write_action_log(
         (
             character_id,
             event_id,
-            "system",
+            "combat" if action.startswith("battle.") else "system",
             messages[action],
             json.dumps({"action": action, **result}, ensure_ascii=False),
             state["current_location_id"],
@@ -885,9 +887,13 @@ def execute_action(
         state = state_with_hp_maximum(character, ensure_game_state(connection, character))
         if expected_version != state["state_version"]:
             raise GameActionError("STATE_VERSION_CONFLICT", "角色状态已变化，请重新读取状态", 409)
+        if state.get("active_battle_id") is not None and action != "battle.attack":
+            raise GameActionError("BATTLE_IN_PROGRESS", "战斗尚未结束，请先在战术页完成战斗。", 409)
         # One settlement ID links the action log to any inventory grant.
         event_id = str(uuid.uuid4())
-        if action == "tactic.set":
+        if action in ("battle.start", "battle.attack"):
+            result = execute_battle(connection, character, state, action, action_payload, event_id, random_source)
+        elif action == "tactic.set":
             result = _execute_tactic_set(connection, state, action_payload)
         elif action == "inventory.sort":
             result = _execute_inventory_sort(connection, state, action_payload)

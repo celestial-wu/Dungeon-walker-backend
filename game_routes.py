@@ -9,6 +9,7 @@ from flask import Blueprint, current_app, jsonify, request, session
 
 try:
     from .auth import login_required
+    from .battle_service import battle_view
     from .board_service import board_page
     from .csrf import csrf_is_valid, csrf_token
     from .currency_service import CurrencyError, coin_counts, ensure_wallet
@@ -26,6 +27,7 @@ try:
     from .mail_service import inbox_page
 except ImportError:
     from auth import login_required
+    from battle_service import battle_view
     from board_service import board_page
     from csrf import csrf_is_valid, csrf_token
     from currency_service import CurrencyError, coin_counts, ensure_wallet
@@ -78,6 +80,26 @@ def _page_args(label: str) -> tuple[str | None, int]:
     if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
         raise GameActionError("VALIDATION_FAILED", f"{label}分页数量必须为 1 到 100 之间的整数", 422)
     return request.args.get("before"), int(limit)
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/battle")
+@login_required
+def get_battle(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "战斗查询不接受额外参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        state = connection.execute("""
+            SELECT COALESCE(s.state_version, 1) AS version, COALESCE(s.current_location_id, 'camp') AS location_id
+            FROM characters c LEFT JOIN game_states s ON s.character_id = c.id
+            WHERE c.id = ? AND c.owner_id = ?
+        """, (character_id, session["user_id"])).fetchone()
+        if state is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        view = battle_view(connection, character_id, state["location_id"])
+    response = jsonify({"state_version": state["version"], **view})
+    response.cache_control.no_store = True
+    return response
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/board")

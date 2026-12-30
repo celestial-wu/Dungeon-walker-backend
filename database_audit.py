@@ -25,6 +25,7 @@ JSON_COLUMNS = (
     ("characters", "id", "request_payload_json"),
     ("game_logs", "id", "detail_json"),
     ("game_action_requests", "character_id", "response_json"),
+    ("battle_events", "action_event_id", "detail_json"),
     ("inventory_stacks", "id", "metadata_json"),
     ("inventory_grant_events", "action_event_id", "metadata_json"),
     ("inventory_grant_events", "action_event_id", "result_json"),
@@ -47,6 +48,9 @@ REQUIRED_TABLES = {
     "quest_progress_events",
     "mail_messages",
     "mail_items",
+    "battle_sessions",
+    "battle_participants",
+    "battle_events",
 }
 
 

@@ -215,6 +215,7 @@
 - `rest_sessions`、`earning_sessions`、`craft_sessions`：仅在玩法需要异步计时、跨请求进行时建立。纯即时动作不必预建 session 表。
 - `mail_messages` 由迁移 010 创建，保存收件角色、投递编号、标题、正文、铜币、投递时间、阅读与领取时间、领取事件编号和软删除时间。
 - `mail_items` 保存每封邮件投递时的物品 ID、名称和数量。同一封邮件内每种物品一条记录。
+- 迁移 `011_battles` 新增 `battle_sessions`、`battle_participants`、`battle_events`，并为 `game_states` 增加 `active_battle_id`。战斗事件按会话版本唯一保存，参战者属性在开战时冻结。
 - 只读系统公告由 `game_catalog.BOARD_NOTICES` 提供，不保存个人阅读状态，无需新增表或迁移。玩家发帖所需的 `board_posts` 仍待后续设计。
 - `faction_reputation`、`board_posts`、`parties`、`party_members`、`battles`、`arena_matches`：按阶段添加，不在 P0 一次性建空壳。
 
@@ -327,6 +328,16 @@
 - 每页默认 20 条，允许 1 至 100 条。首页省略 `before`，后续页传上页的 `next_cursor`，末页返回 `null`。重复、未知参数及当前不可见的游标均返回 422。公告下架或到期导致游标失效时，页面自动重新读取首页。
 - 只读接口不接受客户端指定地点、当前时间或公告内容。展开和收起正文无需请求，不写入游戏日志、幂等记录或浏览器存档。
 
+#### 单人 NPC 战斗
+
+`GET /api/v1/game/<character_id>/battle`
+
+- 仅角色主人可读，不接受查询参数。返回 `state_version`、当前最近战斗 `battle` 和当前位置可发起的 `encounters`。查询不会初始化冒险状态。
+- 未开始战斗的对手从 `game_catalog.BATTLE_ENCOUNTERS` 生成，返回 `encounter_id`、`encounter_version`、名称、生命值、护甲和基础伤害骰。正式目录默认留空。
+- `battle.start` 只接受 `encounter_id` 和 `encounter_version`。开战时保存对手版本、双方生命、护甲、攻击加值、伤害骰和抗性，后续不再读取目录中的战斗数值。
+- `battle.attack` 只接受 `battle_id` 和 `battle_version`。服务端检查角色归属、地点、状态版本、战斗版本和玩家回合，生成 d20 与伤害骰，随后在同一动作中结算 NPC 反击。自然 1 未命中，自然 20 命中，抗性将对应伤害减半并向下取整。
+- 战斗每次请求递增角色状态版本和战斗版本，结果写入 `battle_events` 与冒险日志。胜负时原子更新结束状态并清除 `active_battle_id`。当前首个子功能不发放战利品、经验或货币，也不开放法术、移动和多人战斗。
+
 ### 8.3 动作入口
 
 `POST /api/v1/game/<character_id>/actions`
@@ -348,6 +359,7 @@ Header：`Idempotency-Key: <随机 UUID>`。Body：
 - `travel.move`，页面提交 `destination_id` 和所选路线的 `travel_version`
 - 阶段 2 增加 `inventory.move`、`inventory.use`、`inventory.drop`、`inventory.sort`、`equipment.equip`、`equipment.unequip`、`shop.buy`、`bank.deposit`、`bank.withdraw`、`income.start`、`craft.start`、`currency.exchange`
 - 阶段 3 已接入 `quest.accept`、`quest.claim`、`mail.read`、`mail.claim`。
+- 阶段 4 已接入 `battle.start`、`battle.attack`。
 
 成功响应返回动作结果、最新状态版本、必要的状态变化和日志。错误响应返回稳定错误码。不要要求客户端发送一份完整状态对象回写。
 
@@ -949,6 +961,8 @@ BOARD_NOTICES.update(board_fixture.BOARD_NOTICES)
 
 交付：单人 PvE 战斗会话、NPC、掷骰、回合和动作校验、资源消耗、战斗日志、战术设置和战报。
 
+- [x] **单人 NPC 基础攻击战斗**。支持服务端开战、普通攻击、NPC 反击、回合版本、胜负状态和战斗日志。正式对手目录默认关闭。
+
 验收：
 
 - 客户端不能提交最终命中、伤害和战利品数值。
@@ -956,6 +970,30 @@ BOARD_NOTICES.update(board_fixture.BOARD_NOTICES)
 - 战斗结束奖励和结束状态原子化。
 - 回合请求并发/重复提交不产生双行动。
 - 规则测试覆盖骰点边界、抗性、死亡/倒地和资源消耗。
+
+#### 本次验证 · 单人 NPC 基础攻击战斗
+
+逻辑测试通过，等待用户验证。迁移 `011_battles` 新增三张战斗表，并给 `game_states` 增加 `active_battle_id`。已验证从 010 升级、重复初始化、旧邮件状态和动作幂等记录保持不变。未启动服务，未改动实际存档。
+
+在后端目录运行战斗专项测试。
+
+~~~powershell
+.\venv\Scripts\python.exe -B -m unittest tests.test_battles -v
+~~~
+
+正式战斗目录 `BATTLE_ENCOUNTERS` 默认留空。页面验收请使用独立测试库，在 `game_catalog.py` 末尾临时加入以下两行，验收后移除。
+
+~~~python
+from tests import battle_fixture
+BATTLE_ENCOUNTERS.update(battle_fixture.BATTLE_ENCOUNTERS)
+~~~
+
+1. 使用生命值正常的营地角色打开“战术”。初始应显示“当前地点暂无可发起的战斗”。启用测试目录后刷新，应看到“营地陪练”。
+2. 点击“开始战斗”并确认。页面显示第 1 回合、双方生命值和“普通攻击”。刷新页面后战斗仍在进行。
+3. 点击一次“普通攻击”。服务端生成攻击和 NPC 反击，页面显示对手生命值变化。客户端请求只能包含对手/战斗 ID 和版本，不能提交命中、伤害或目标生命。
+4. 再次攻击直到“战斗胜利”。刷新后显示胜利状态，普通攻击按钮消失，角色生命和日志保持服务端结果。当前版本不发放战利品、经验或货币。
+
+后端全量 225 项测试通过，其中战斗专项 9 项、迁移测试 6 项。离线页面验证了空目录、开战、两回合攻击、刷新恢复、胜利、意图字段、localStorage 只保留界面偏好及 320 像素窄屏显示。正式敌人、伤害、抗性和奖励目录仍为测试 fixture，尚未开放正式玩法。
 
 ### 阶段 5：多人和社交扩展
 

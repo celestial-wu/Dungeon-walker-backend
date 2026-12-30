@@ -142,3 +142,6 @@ INITIAL_MAIL: dict[str, dict] = {}
 
 # Reviewed system notices only. Each entry must explicitly select a location or None (global).
 BOARD_NOTICES: dict[str, dict] = {}
+
+# Single-opponent combat is opt-in. Only isolated fixtures define opponents and attacks.
+BATTLE_ENCOUNTERS: dict[str, dict] = {}
