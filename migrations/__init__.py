@@ -19,6 +19,7 @@ MIGRATION_MODULES = (
     "migrations.009_exploration_quests",
     "migrations.010_mail",
     "migrations.011_battles",
+    "migrations.012_parties",
 )
 
 

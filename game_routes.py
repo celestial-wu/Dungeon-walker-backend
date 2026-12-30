@@ -25,6 +25,7 @@ try:
     from .http_utils import error_response
     from .quest_service import quest_list
     from .mail_service import inbox_page
+    from .party_service import execute_party_action, party_preview, party_view
 except ImportError:
     from auth import login_required
     from battle_service import battle_report_page, battle_view
@@ -43,6 +44,7 @@ except ImportError:
     from http_utils import error_response
     from quest_service import quest_list
     from mail_service import inbox_page
+    from party_service import execute_party_action, party_preview, party_view
 
 
 game_api_bp = Blueprint("game_api", __name__)
@@ -53,6 +55,58 @@ game_api_bp = Blueprint("game_api", __name__)
 @game_api_bp.errorhandler(GameActionError)
 def game_error(error):
     return error_response(error.code, error.message, error.status, getattr(error, "fields", []))
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/party")
+@login_required
+def get_party(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "组队查询不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if character is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        result = party_view(connection, character_id)
+    response = jsonify(result)
+    response.cache_control.no_store = True
+    return response
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/party/lookup/<party_id>")
+@login_required
+def get_party_preview(character_id: str, party_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "队伍预览不接受查询参数", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if character is None:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        result = party_preview(connection, party_id)
+    response = jsonify({"party": result})
+    response.cache_control.no_store = True
+    return response
+
+
+@game_api_bp.post("/api/v1/game/<character_id>/party/actions")
+@login_required
+def party_action(character_id: str):
+    if not csrf_is_valid():
+        return error_response("CSRF_FAILED", "缺少或无效的 CSRF token", 403)
+    if not request.is_json:
+        return error_response("INVALID_JSON", "请求必须使用 application/json", 400)
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return error_response("INVALID_JSON", "请求体不是有效 JSON", 400)
+    idempotency_key = request.headers.get("Idempotency-Key", "")
+    if not idempotency_key.strip() or len(idempotency_key) > 128:
+        return error_response("VALIDATION_FAILED", "必须提供 1 到 128 字符的 Idempotency-Key", 422)
+    with closing(connect_db(current_app)) as connection:
+        response = execute_party_action(
+            connection, character_id, session["user_id"], payload, idempotency_key.strip(),
+        )
+    return jsonify(response)
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/economy")
