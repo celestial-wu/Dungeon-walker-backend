@@ -28,6 +28,7 @@ $env:DUNGEON_DB_PATH = 'D:\devtools\data\test.sqlite3'
 - inventory_service.py：事务内可信物品发放、堆叠合并与业务事件幂等，不提供玩家直接发放接口。
 - character_rules.py：角色校验、属性计算和服务端规则。
 - auth.py：登录会话、注册登录接口和登录保护装饰器。
+- security_audit.py：生产密钥、调试开关和会话 Cookie 配置审计。
 - pages.py：登录页、角色栏位页、创建页和冒险界面。
 - character_routes.py：角色创建、读取、删除和健康检查接口。
 - serializers.py：数据库行到 API / 模板数据的转换。
@@ -84,6 +85,8 @@ BANK_RULES = {
 ```powershell
 .\venv\Scripts\python.exe -B database_backup.py restore D:\backups\dungeon-walker.sqlite3 --target D:\restore\dungeon-walker.sqlite3
 ```
+
+可在部署前运行 `python -B security_audit.py` 检查安全配置。生产环境设置 `DUNGEON_ENV=production`，并从部署密钥管理设施注入至少 32 字节、包含足够字符变化且不带空白的 `DUNGEON_SECRET_KEY`。生产环境检测到密钥缺失或 `FLASK_DEBUG` 开启时，审计命令失败，应用也会拒绝创建。生产会话 Cookie 启用 `Secure`、`HttpOnly` 和 `SameSite=Lax`。审计结果只显示检查状态和错误码，不显示密钥。该命令检查运行配置，不替代部署设施、依赖漏洞或渗透测试审查。
 
 SQLite 连接启用外键约束，并设置 5 秒写锁等待时间。首次读取冒险状态会在写事务中幂等创建状态和钱包。
 
