@@ -126,6 +126,63 @@ class DatabaseAuditTest(unittest.TestCase):
         self.assertEqual(result["foreign_key_issues"][0]["table"], "character_wallets")
         self.assertEqual(result["foreign_key_issues"][0]["parent_table"], "characters")
 
+    def test_missing_party_table_is_reported(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute("DROP TABLE party_quest_progress_events")
+            connection.commit()
+            result = audit_database(connection)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["missing_tables"], ["party_quest_progress_events"])
+
+    def test_invalid_party_action_response_json_is_reported(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute(
+                """
+                INSERT INTO party_action_requests
+                (character_id, idempotency_key, request_hash, response_json, created_at)
+                VALUES (?, 'audit-party-event', 'hash', '{invalid', 'test')
+                """,
+                (self.character_id,),
+            )
+            connection.commit()
+            result = audit_database(connection)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["invalid_json"], [{
+            "code": "INVALID_JSON",
+            "table": "party_action_requests",
+            "row_key": self.character_id,
+            "column": "response_json",
+        }])
+
+    def test_invalid_party_event_json_is_reported(self):
+        with closing(main.connect_db()) as connection:
+            connection.execute(
+                """
+                INSERT INTO parties
+                (id, captain_character_id, status, version, created_at, updated_at, dissolved_at)
+                VALUES ('audit-party', ?, 'active', 1, 'test', 'test', NULL)
+                """,
+                (self.character_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO party_events (party_id, event_type, detail_json, created_at)
+                VALUES ('audit-party', 'test', '{invalid', 'test')
+                """
+            )
+            connection.commit()
+            result = audit_database(connection)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["invalid_json"], [{
+            "code": "INVALID_JSON",
+            "table": "party_events",
+            "row_key": 1,
+            "column": "detail_json",
+        }])
+
     def test_cli_opens_database_read_only_and_reports_clean_result(self):
         project_root = Path(__file__).resolve().parents[1]
         environment = os.environ.copy()

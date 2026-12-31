@@ -29,8 +29,11 @@ JSON_COLUMNS = (
     ("inventory_stacks", "id", "metadata_json"),
     ("inventory_grant_events", "action_event_id", "metadata_json"),
     ("inventory_grant_events", "action_event_id", "result_json"),
+    ("party_events", "id", "detail_json"),
+    ("party_action_requests", "character_id", "response_json"),
 )
 REQUIRED_TABLES = {
+    "schema_migrations",
     "users",
     "characters",
     "game_states",
@@ -51,6 +54,15 @@ REQUIRED_TABLES = {
     "battle_sessions",
     "battle_participants",
     "battle_events",
+    "parties",
+    "party_members",
+    "party_requests",
+    "party_events",
+    "party_action_requests",
+    "party_quest_instances",
+    "party_quest_objectives",
+    "party_quest_members",
+    "party_quest_progress_events",
 }
 
 

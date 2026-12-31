@@ -73,6 +73,18 @@ BANK_RULES = {
 
 可使用 `.\venv\Scripts\python.exe database_audit.py` 以只读方式检查 SQLite 完整性、外键、已保存 JSON 和货币账本。命令要求目标数据库已存在，发现数据问题时退出码为 1，无法读取数据库时退出码为 2。
 
+可使用以下命令创建经过完整性检查的在线 SQLite 备份。默认读取 `DUNGEON_DB_PATH` 指定的数据库，也可传入 `--source`。
+
+```powershell
+.\venv\Scripts\python.exe -B database_backup.py create --output D:\backups\dungeon-walker.sqlite3
+```
+
+恢复时指定一个尚不存在的目标路径。恢复完成后工具会再次运行完整性检查。目标路径若已存在，命令会拒绝覆盖。恢复后的数据库可通过 `DUNGEON_DB_PATH` 指向该路径供应用使用。
+
+```powershell
+.\venv\Scripts\python.exe -B database_backup.py restore D:\backups\dungeon-walker.sqlite3 --target D:\restore\dungeon-walker.sqlite3
+```
+
 SQLite 连接启用外键约束，并设置 5 秒写锁等待时间。首次读取冒险状态会在写事务中幂等创建状态和钱包。
 
 ## 验证探索物品奖励
