@@ -30,4 +30,6 @@ INCOME_ACTIVITIES = {
 }
 EXCHANGE_RATES = {"gold": 100, "silver": 10}
 BANK_RULES = {"access_location_ids": {"camp"}, "max_stacks": 5}
+INVENTORY_RULES = {}
+ITEM_WEIGHTS = {}
 ITEM_USE_RULES = {"healing-potion": {"heal_hp": 3}}

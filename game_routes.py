@@ -8,6 +8,10 @@ from contextlib import closing
 from flask import Blueprint, current_app, jsonify, request, session
 
 try:
+    from .adventure_service import adventure_view
+    from .site_service import site_options
+    from .recovery_service import recovery_view
+    from .game_state import state_with_hp_maximum
     from .auth import login_required
     from .battle_service import battle_report_page, battle_view
     from .board_service import board_page
@@ -22,11 +26,17 @@ try:
         ensure_game_state, load_container_stacks, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
+    from .location_service import location_guide
     from .http_utils import error_response
     from .quest_service import quest_list
     from .mail_service import inbox_page
+    from .reward_service import pending_loot
     from .party_service import execute_party_action, party_preview, party_view
 except ImportError:
+    from adventure_service import adventure_view
+    from site_service import site_options
+    from recovery_service import recovery_view
+    from game_state import state_with_hp_maximum
     from auth import login_required
     from battle_service import battle_report_page, battle_view
     from board_service import board_page
@@ -41,9 +51,11 @@ except ImportError:
         ensure_game_state, load_container_stacks, load_inventory_stacks, load_owned_character, load_owned_inventory_summary,
         serialize_currency, serialize_game_state, serialize_inventory_stack, serialize_item_catalog, serialize_log,
     )
+    from location_service import location_guide
     from http_utils import error_response
     from quest_service import quest_list
     from mail_service import inbox_page
+    from reward_service import pending_loot
     from party_service import execute_party_action, party_preview, party_view
 
 
@@ -210,6 +222,21 @@ def get_mail(character_id: str):
     return jsonify({"state_version": owner["version"], **page})
 
 
+@game_api_bp.get("/api/v1/game/<character_id>/rewards")
+@login_required
+def get_pending_rewards(character_id: str):
+    before, limit = _page_args("待领战利品")
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        summary = load_owned_inventory_summary(connection, character_id, session["user_id"])
+        if not summary:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        page = pending_loot(connection, character_id, before, limit)
+    response = jsonify({"state_version": summary["state_version"], **page})
+    response.cache_control.no_store = True
+    return response
+
+
 @game_api_bp.get("/api/v1/game/<character_id>/quests")
 @login_required
 def get_quests(character_id: str):
@@ -226,6 +253,25 @@ def get_quests(character_id: str):
         ).fetchone()
         quests = quest_list(connection, character, state["current_location_id"] if state else "camp")
         return jsonify({"state_version": state["state_version"] if state else 1, "quests": quests})
+
+
+@game_api_bp.get("/api/v1/game/<character_id>/sites")
+@login_required
+def get_sites(character_id: str):
+    if request.args:
+        return error_response("VALIDATION_FAILED", "探索点查询以角色当前位置为准", 422)
+    with closing(connect_db(current_app)) as connection:
+        connection.execute("BEGIN")
+        character = load_owned_character(connection, character_id, session["user_id"])
+        if not character:
+            return error_response("CHARACTER_NOT_FOUND", "角色不存在", 404)
+        state = connection.execute("SELECT * FROM game_states WHERE character_id = ?", (character_id,)).fetchone()
+        state = state or {"state_version": 1, "current_location_id": "camp", "hp_current": 1, "injuries": 0}
+        sites = site_options(connection, character, state)
+    response = jsonify({"state_version": state["state_version"], "location_id": state["current_location_id"],
+                        "sites": sites})
+    response.cache_control.no_store = True
+    return response
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/travel")
@@ -290,19 +336,53 @@ def get_bank(character_id: str):
     })
 
 
+def _log_page(connection, character_id):
+    """Fetch one chronological window. An earlier page never advances a client's live cursor."""
+    args = request.args
+    modes = [key for key in ("log_after", "log_before", "log_latest") if key in args]
+    if len(modes) > 1 or any(len(args.getlist(key)) > 1 for key in (*modes, "log_limit")):
+        raise GameActionError("VALIDATION_FAILED", "日志查询只能使用一种游标，参数不可重复", 422)
+    mode = modes[0] if modes else "log_after"
+    cursor = args.get(mode, "0")
+    limit = args.get("log_limit", "100")
+    if (not re.fullmatch(r"[0-9]{1,19}", cursor) or int(cursor) > 2**63 - 1
+            or not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100
+            or mode == "log_latest" and cursor != "1"):
+        raise GameActionError("VALIDATION_FAILED", "日志游标或数量超出范围", 422)
+    anchor, size = int(cursor), int(limit)
+    if mode == "log_before" and not connection.execute(
+        "SELECT 1 FROM game_logs WHERE character_id = ? AND id = ?", (character_id, anchor)
+    ).fetchone():
+        raise GameActionError("VALIDATION_FAILED", "找不到该角色的历史日志游标", 422)
+    reverse = mode != "log_after"
+    where = {"log_after": "id > ?", "log_before": "id < ?", "log_latest": "id > ?"}[mode]
+    if mode == "log_latest":
+        anchor = 0
+    rows = connection.execute(
+        f"SELECT * FROM game_logs WHERE character_id = ? AND {where} "
+        f"ORDER BY id {'DESC' if reverse else 'ASC'} LIMIT ?",
+        (character_id, anchor, size + 1),
+    ).fetchall()
+    more = len(rows) > size
+    rows = rows[:size]
+    if reverse:
+        rows.reverse()
+    return {
+        "logs": [serialize_log(row) for row in rows],
+        "next_log_cursor": rows[-1]["id"] if rows else anchor,
+        "previous_log_cursor": rows[0]["id"] if reverse and more else None,
+        "has_newer_logs": not reverse and more,
+    }
+
+
 @game_api_bp.get("/api/v1/game/<character_id>/state")
 @login_required
 def get_game_state(character_id: str):
     include_inventory = request.args.get("include_inventory", "1")
     if include_inventory not in ("0", "1") or len(request.args.getlist("include_inventory")) > 1:
         return error_response("VALIDATION_FAILED", "include_inventory 必须是 0 或 1", 422)
-    try:
-        log_after = int(request.args.get("log_after", "0"))
-        log_limit = int(request.args.get("log_limit", "100"))
-    except ValueError:
-        return error_response("VALIDATION_FAILED", "日志游标必须是整数", 422)
-    if log_after < 0 or log_limit < 1 or log_limit > 100:
-        return error_response("VALIDATION_FAILED", "日志游标或数量超出范围", 422)
+    if request.args.getlist("include_guide") not in ([], ["0"], ["1"]):
+        return error_response("VALIDATION_FAILED", "include_guide 必须是 0 或 1", 422)
     with closing(connect_db(current_app)) as connection:
         connection.execute("BEGIN IMMEDIATE")
         character = load_owned_character(connection, character_id, session["user_id"])
@@ -314,26 +394,18 @@ def get_game_state(character_id: str):
         denominations = coin_counts(connection, character_id, currency_copper)
         equipment = load_equipment(connection, character_id)
         inventory = load_inventory_stacks(connection, character_id) if include_inventory == "1" else None
-        logs = connection.execute(
-            """
-            SELECT * FROM game_logs
-            WHERE character_id = ? AND id > ?
-            ORDER BY id
-            LIMIT ?
-            """,
-            (character_id, log_after, log_limit),
-        ).fetchall()
+        page = _log_page(connection, character_id)
         snapshot = serialize_game_state(character, state, inventory, currency_copper,
                                         denominations=denominations, equipment=equipment)
+        if request.args.get("include_guide") == "1":
+            snapshot["guide"] = location_guide(connection, character, state)
+            snapshot["recovery"] = recovery_view(connection, character, state_with_hp_maximum(character, state))
+        if request.args.get("include_guide") == "1" or ("active_run_id" in state.keys() and state["active_run_id"]):
+            snapshot["adventure"] = adventure_view(connection, character, state, current_app.config.get("GAME_CLOCK"))
         connection.commit()
-    serialized_logs = [serialize_log(row) for row in logs]
-    next_cursor = serialized_logs[-1]["id"] if serialized_logs else log_after
-    return jsonify({
-        "csrf_token": csrf_token(),
-        "state": snapshot,
-        "logs": serialized_logs,
-        "next_log_cursor": next_cursor,
-    })
+    response = jsonify({"csrf_token": csrf_token(), "state": snapshot, **page})
+    response.cache_control.no_store = True
+    return response
 
 
 @game_api_bp.get("/api/v1/game/<character_id>/item-catalog")
@@ -494,6 +566,7 @@ def game_action(character_id: str):
                 payload,
                 idempotency_key.strip(),
                 random_source=current_app.config.get("GAME_RANDOM_SOURCE"),
+                clock=current_app.config.get("GAME_CLOCK"),
             )
         return jsonify(response)
     except GameActionError as error:

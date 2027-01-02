@@ -11,7 +11,11 @@ import sqlite3
 import uuid
 
 try:
-    from .battle_service import execute_battle
+    from .adventure_service import advance_run, server_now_ms, settle_battle_run, start_legacy, start_run
+    from .game_catalog import TRAVEL_VIA
+    from .site_service import record_site
+    from .recovery_service import apply_condition, execute_rest, first_aid, tick_effects
+    from .battle_service import TURN_ACTIONS, execute_battle
     from .currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from .db import utc_now
     from .game_errors import GameActionError, validate_intent
@@ -35,13 +39,18 @@ try:
     from .game_state import MAX_JS_SAFE_INTEGER, ensure_game_state, load_owned_character, state_with_hp_maximum
     from .equipment_service import change_equipment
     from .economy_service import CATALOGS, execute_economy
-    from .inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
+    from .inventory_service import InventoryError, check_capacity, consume_stack, require_unreserved
     from .progression_service import award_experience
     from .quest_service import execute_quest, record_exploration
     from .party_quest_service import claim_party_quest, record_party_exploration
     from .mail_service import execute_mail
+    from .reward_service import claim_loot, deliver_loot, loot_text
 except ImportError:
-    from battle_service import execute_battle
+    from adventure_service import advance_run, server_now_ms, settle_battle_run, start_legacy, start_run
+    from game_catalog import TRAVEL_VIA
+    from site_service import record_site
+    from recovery_service import apply_condition, execute_rest, first_aid, tick_effects
+    from battle_service import TURN_ACTIONS, execute_battle
     from currency_service import CurrencyError, MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
     from game_errors import GameActionError, validate_intent
@@ -65,11 +74,12 @@ except ImportError:
     from game_state import MAX_JS_SAFE_INTEGER, ensure_game_state, load_owned_character, state_with_hp_maximum
     from equipment_service import change_equipment
     from economy_service import CATALOGS, execute_economy
-    from inventory_service import InventoryError, check_capacity, consume_stack, grant_inventory_item, require_unreserved
+    from inventory_service import InventoryError, check_capacity, consume_stack, require_unreserved
     from progression_service import award_experience
     from quest_service import execute_quest, record_exploration
     from party_quest_service import claim_party_quest, record_party_exploration
     from mail_service import execute_mail
+    from reward_service import claim_loot, deliver_loot, loot_text
 
 
 def request_hash(payload: dict) -> str:
@@ -100,7 +110,7 @@ def _validate_action_payload(payload: dict) -> tuple[str, int, dict]:
 def _execute_tactic_set(connection: sqlite3.Connection, state: sqlite3.Row, payload: dict) -> dict:
     tactic_id = payload.get("tactic_id")
     valid_tactics = {"careful", "balanced", "aggressive"}
-    if tactic_id not in valid_tactics:
+    if not isinstance(tactic_id, str) or tactic_id not in valid_tactics or set(payload) != {"tactic_id"}:
         raise GameActionError(
             "VALIDATION_FAILED",
             "无效的战术倾向",
@@ -496,54 +506,6 @@ def _execute_bank_transfer(
     }
 
 
-def _execute_rest(connection: sqlite3.Connection, state: dict, payload: dict) -> dict:
-    kind = payload.get("kind")
-    if kind not in REST_RULES:
-        raise GameActionError(
-            "VALIDATION_FAILED",
-            "无效的休息类型",
-            422,
-            [{"field": "payload.kind", "message": "必须是 short 或 long"}],
-        )
-    requested_location = payload.get("location_id", state["current_location_id"])
-    if not isinstance(requested_location, str) or requested_location != state["current_location_id"]:
-        raise GameActionError("ACTION_NOT_ALLOWED", "只能在当前地点休息", 409)
-    if requested_location not in REST_ALLOWED_LOCATION_IDS:
-        raise GameActionError("ACTION_NOT_ALLOWED", "当前地点不允许休息", 409)
-
-    rules = REST_RULES[kind]
-    maximum = state["hp_maximum"]
-    current_hp = state["hp_current"]
-    current_injuries = state["injuries"]
-    restored_hp = max(rules["heal_minimum"], math.ceil(maximum * rules["heal_fraction"]))
-    next_hp = min(maximum, current_hp + restored_hp)
-    next_injuries = max(0, current_injuries - rules["reduce_injuries"])
-    next_time = state["time_of_day"]
-    if rules["advance_time"]:
-        next_time = TIME_OF_DAY_NEXT.get(next_time, "day")
-    if next_hp == current_hp and next_injuries == current_injuries and next_time == state["time_of_day"]:
-        raise GameActionError("ACTION_NOT_ALLOWED", "当前状态无需休息", 409)
-
-    connection.execute(
-        """
-        UPDATE game_states
-        SET hp_current = ?, injuries = ?, time_of_day = ?,
-            state_version = state_version + 1, updated_at = ?
-        WHERE character_id = ?
-        """,
-        (next_hp, next_injuries, next_time, utc_now(), state["character_id"]),
-    )
-    return {
-        "kind": kind,
-        "hp_before": current_hp,
-        "hp_after": next_hp,
-        "hp_restored": next_hp - current_hp,
-        "injuries_before": current_injuries,
-        "injuries_after": next_injuries,
-        "time_of_day": next_time,
-    }
-
-
 def _travel_option(origin: str, destination_id: str, time_of_day: str) -> dict:
     """Use the same public terms for the route list and settlement."""
     destination = TRAVEL_LOCATIONS[destination_id]
@@ -561,9 +523,25 @@ def _travel_option(origin: str, destination_id: str, time_of_day: str) -> dict:
             or type(level) is not int or not 1 <= level <= MAX_JS_SAFE_INTEGER
             or not isinstance(name, str) or not name.strip() or not isinstance(region, str)):
         raise GameActionError("INTERNAL_ERROR", "旅行路线配置异常", 500)
+    via = TRAVEL_VIA.get((origin, destination_id), ())
+    if (not isinstance(via, (tuple, list)) or any(not isinstance(p, str) or p not in TRAVEL_LOCATIONS for p in via)
+            or len(set((origin, *via, destination_id))) != len(via) + 2):
+        raise GameActionError("INTERNAL_ERROR", "中转路线配置异常", 500)
+    for stop in via:
+        minute_count = TRAVEL_LOCATIONS[stop]["travel_minutes"]
+        required = TRAVEL_LOCATIONS[stop]["minimum_level"]
+        if type(minute_count) is not int or minute_count < 0 or type(required) is not int or required < 1:
+            raise GameActionError("INTERNAL_ERROR", "中转地点配置异常", 500)
+        minutes += minute_count
+        level = max(level, required)
+    cost = 0 if destination_id == "camp" else cost * (len(via) + 1)
+    if minutes > MAX_JS_SAFE_INTEGER or cost > MAX_SQLITE_INTEGER:
+        raise GameActionError("INTERNAL_ERROR", "路线总计超出范围", 500)
     option = {
         "from_location_id": origin, "destination_id": destination_id,
         "destination_name": name, "region": region, "minimum_level": level,
+        "via": [{"id": p, "name": TRAVEL_LOCATIONS[p]["name"]} for p in via],
+        "free_return": destination_id == "camp" or "camp" in TRAVEL_ROUTES.get(destination_id, set()),
         "travel_minutes": minutes, "cost_copper": cost,
         "arrival_time_of_day": TIME_OF_DAY_NEXT[time_of_day] if advance else time_of_day,
     }
@@ -573,11 +551,17 @@ def _travel_option(origin: str, destination_id: str, time_of_day: str) -> dict:
     return option
 
 
+def _connected(origin, destination):
+    path = (origin, *TRAVEL_VIA.get((origin, destination), ()), destination)
+    return all(end in TRAVEL_ROUTES.get(start, set()) for start, end in zip(path, path[1:]))
+
+
 def travel_options(origin: str, time_of_day: str) -> list[dict]:
     routes = TRAVEL_ROUTES.get(origin, set())
     return [
         _travel_option(origin, destination_id, time_of_day)
-        for destination_id in TRAVEL_LOCATIONS if destination_id != origin and destination_id in routes
+        for destination_id in TRAVEL_LOCATIONS
+        if destination_id != origin and destination_id in routes and _connected(origin, destination_id)
     ]
 
 
@@ -590,7 +574,7 @@ def _execute_travel(connection: sqlite3.Connection, character, state: dict, payl
         raise GameActionError("CONTENT_NOT_FOUND", "目的地不存在", 404)
     if destination_id == origin:
         raise GameActionError("ACTION_NOT_ALLOWED", "已经在该地点", 409)
-    if destination_id not in TRAVEL_ROUTES.get(origin, set()):
+    if destination_id not in TRAVEL_ROUTES.get(origin, set()) or not _connected(origin, destination_id):
         raise GameActionError("ACTION_NOT_ALLOWED", "当前地点没有通往该目的地的路线", 409)
 
     option = _travel_option(origin, destination_id, state["time_of_day"])
@@ -645,11 +629,13 @@ def _pick_exploration_result(rule: dict, random_source=None) -> dict:
 
 def _grant_exploration_item(
     connection: sqlite3.Connection, character_id: str, location_id: str, result_id: str, event_id: str,
+    terms=None,
 ) -> dict | None:
-    key = (location_id, result_id)
-    if key not in EXPLORATION_ITEM_REWARDS:
+    key = result_id if terms else (location_id, result_id)
+    rewards = terms["items"] if terms else EXPLORATION_ITEM_REWARDS
+    if key not in rewards:
         return None
-    reward = EXPLORATION_ITEM_REWARDS[key]
+    reward = rewards[key]
     if (
         not isinstance(reward, dict)
         or set(reward) != {"item_id", "quantity"}
@@ -661,26 +647,18 @@ def _grant_exploration_item(
         logging.getLogger(__name__).error("Invalid exploration item reward for %s/%s", location_id, result_id)
         raise GameActionError("INTERNAL_ERROR", "探索奖励配置异常，本次探索未结算", 500)
 
-    item_id = reward["item_id"]
-    try:
-        grant = grant_inventory_item(connection, character_id, item_id, reward["quantity"], event_id)
-    except InventoryError as error:
-        raise GameActionError(error.code, error.message, error.status) from error
-
-    display = {**grant, "name": ITEM_CATALOG[item_id]["name"]}
-    for field in ("quantity_granted", "quantity_after"):
-        if grant[field] > MAX_JS_SAFE_INTEGER:
-            display[f"{field}_text"] = str(grant[field])
-    return display
+    return deliver_loot(connection, character_id, event_id, reward["item_id"], reward["quantity"], solo=True)
 
 
 def _grant_exploration_currency(
     connection: sqlite3.Connection, character_id: str, location_id: str, result_id: str, event_id: str,
+    terms=None,
 ) -> dict | None:
-    key = (location_id, result_id)
-    if key not in EXPLORATION_CURRENCY_REWARDS:
+    key = result_id if terms else (location_id, result_id)
+    rewards = terms["currency"] if terms else EXPLORATION_CURRENCY_REWARDS
+    if key not in rewards:
         return None
-    reward = EXPLORATION_CURRENCY_REWARDS[key]
+    reward = rewards[key]
     if (
         not isinstance(reward, dict)
         or set(reward) != {"delta_copper"}
@@ -716,6 +694,7 @@ def _execute_exploration(
     payload: dict,
     event_id: str,
     random_source=None,
+    *, terms=None,
 ) -> dict:
     allowed_fields = {"location_id"}
     unknown_fields = sorted(set(payload) - allowed_fields)
@@ -735,20 +714,21 @@ def _execute_exploration(
             422,
             [{"field": "payload.location_id", "message": "必须是非空字符串"}],
         )
-    if location_id not in EXPLORATION_ALLOWED_LOCATION_IDS:
+    if not terms and location_id not in EXPLORATION_ALLOWED_LOCATION_IDS:
         raise GameActionError("CONTENT_NOT_FOUND", "探索地点不存在", 404)
     if location_id != state["current_location_id"]:
         raise GameActionError("ACTION_NOT_ALLOWED", "只能探索当前地点", 409)
     if state["hp_current"] <= 0:
         raise GameActionError("ACTION_NOT_ALLOWED", "生命值为零时不能探索", 409)
 
-    rule = EXPLORATION_RULES[location_id]
-    result_definition = _pick_exploration_result(rule, random_source)
+    rule = terms["rule"] if terms else EXPLORATION_RULES[location_id]
+    result_definition = (rule["results"][0] if terms and terms.get("encounter")
+                         else _pick_exploration_result(rule, random_source))
     item_reward = _grant_exploration_item(
-        connection, character["id"], location_id, result_definition["id"], event_id,
+        connection, character["id"], location_id, result_definition["id"], event_id, terms,
     )
     currency_reward = _grant_exploration_currency(
-        connection, character["id"], location_id, result_definition["id"], event_id,
+        connection, character["id"], location_id, result_definition["id"], event_id, terms,
     )
     experience = result_definition["experience"]
     updated_character = character
@@ -766,7 +746,8 @@ def _execute_exploration(
         updated_maximum = int(updated_character["derived"]["hit_points"]["maximum"])
     maximum_gain = max(0, updated_maximum - previous_maximum)
     hp_before_damage = min(updated_maximum, state["hp_current"] + maximum_gain)
-    damage = result_definition["damage"]
+    conditions = tick_effects(connection, character["id"], "explore")
+    damage = result_definition["damage"] + sum(effect["damage"] for effect in conditions)
     next_hp = max(0, hp_before_damage - damage)
     requested_injuries = result_definition["injuries"]
     next_injuries = min(MAX_INJURIES, state["injuries"] + requested_injuries)
@@ -805,13 +786,26 @@ def _execute_exploration(
         "injuries_added": next_injuries - state["injuries"],
         "time_of_day": next_time,
     }
+    if conditions:
+        result["effect_ticks"] = conditions
+        result["message"] += " " + "、".join(f"{e['name']}造成 {e['damage']} 点伤害" for e in conditions) + "。"
+    if result_definition.get("effect_id"):
+        effect = apply_condition(connection, character["id"], result_definition["effect_id"], event_id)
+        result["condition"] = effect
+        result["message"] += f" 受到{effect['name']}影响，持续 {effect['remaining']} 轮。"
     if item_reward is not None:
         result["item_reward"] = item_reward
-        result["message"] += f" 获得{item_reward['name']} × {item_reward['quantity_granted']}。"
+        result["message"] += " " + loot_text(item_reward)
     if currency_reward is not None:
         result["currency_reward"] = currency_reward
         amount_text = currency_reward.get("delta_copper_text", str(currency_reward["delta_copper"]))
         result["message"] += f" 获得铜币 × {amount_text}。"
+    if terms and "step" in terms:
+        site = record_site(connection, character["id"], terms, event_id)
+        result["site_progress"] = site
+        result["message"] += f" {site['name']} {site['before']}% → {site['after']}%。"
+        if site["unlocked"]:
+            result["message"] += " 解锁" + "、".join(site["unlocked"]) + "。"
     progress = record_exploration(connection, character["id"], location_id, event_id)
     if progress:
         result["quest_progress"] = progress
@@ -852,7 +846,7 @@ def _write_action_log(
         (
             character_id,
             event_id,
-            "combat" if action.startswith("battle.") else "system",
+            "combat" if action.startswith("battle.") or result.get("battle_id") else "system",
             messages[action],
             json.dumps({"action": action, **result}, ensure_ascii=False),
             state["current_location_id"],
@@ -869,6 +863,7 @@ def execute_action(
     payload: dict,
     idempotency_key: str,
     random_source=None,
+    clock=None,
 ) -> dict:
     action, expected_version, action_payload = _validate_action_payload(payload)
     body_hash = request_hash(payload)
@@ -895,12 +890,28 @@ def execute_action(
         state = state_with_hp_maximum(character, ensure_game_state(connection, character))
         if expected_version != state["state_version"]:
             raise GameActionError("STATE_VERSION_CONFLICT", "角色状态已变化，请重新读取状态", 409)
-        if state.get("active_battle_id") is not None and action != "battle.attack":
+        if state.get("active_battle_id") is not None and action not in TURN_ACTIONS:
             raise GameActionError("BATTLE_IN_PROGRESS", "战斗尚未结束，请先在战术页完成战斗。", 409)
+        if (state.get("active_run_id") and not state.get("active_battle_id")
+                and action not in ("adventure.resolve", "adventure.stop")):
+            raise GameActionError("ADVENTURE_IN_PROGRESS", "行动中只能查看状态或停止行动", 409)
         # One settlement ID links the action log to any inventory grant.
         event_id = str(uuid.uuid4())
-        if action in ("battle.start", "battle.attack"):
-            result = execute_battle(connection, character, state, action, action_payload, event_id, random_source)
+        if action == "adventure.start":
+            result = start_run(connection, character, state, action_payload, server_now_ms(clock))
+        elif action in ("adventure.resolve", "adventure.stop"):
+            result = advance_run(connection, character, state, action, action_payload, event_id,
+                                 random_source, server_now_ms(clock), _execute_exploration)
+        elif action in ("exploration.start", "income.start"):
+            result = start_legacy(connection, character, state, action, action_payload, event_id, random_source,
+                                  server_now_ms(clock), _execute_exploration)
+        elif action == "battle.start" or action in TURN_ACTIONS:
+            def finish_encounter(outcome):
+                settle_battle_run(connection, character, state, outcome, event_id, server_now_ms(clock),
+                                  _execute_exploration)
+
+            result = execute_battle(connection, character, state, action, action_payload, event_id, random_source,
+                                    on_end=finish_encounter)
         elif action == "tactic.set":
             result = _execute_tactic_set(connection, state, action_payload)
         elif action == "inventory.sort":
@@ -926,7 +937,18 @@ def execute_action(
         elif action == "bank.withdraw":
             result = _execute_bank_transfer(connection, state, action_payload, "withdraw")
         elif action == "rest.start":
-            result = _execute_rest(connection, state, action_payload)
+            result = execute_rest(connection, character, state, action_payload, event_id)
+        elif action == "recovery.aid":
+            result = first_aid(connection, character, state, action_payload)
+        elif action == "recovery.return":
+            if (action_payload or state["current_location_id"] == "camp"
+                    or (state["hp_current"] > 0 and state["injuries"] < MAX_INJURIES)):
+                raise GameActionError("ACTION_NOT_ALLOWED", "仅倒地或满伤势时可请求紧急护送", 409)
+            connection.execute("""
+                UPDATE game_states SET current_location_id='camp', state_version=state_version+1, updated_at=?
+                WHERE character_id=?
+            """, (utc_now(), character_id))
+            result = {"message": "巡路人已免费将你护送到营地，请在休息页恢复。"}
         elif action == "travel.move":
             result = _execute_travel(connection, character, state, action_payload, event_id)
         elif action in ("quest.accept", "quest.claim"):
@@ -940,8 +962,8 @@ def execute_action(
             """, (utc_now(), character_id))
         elif action in ("mail.read", "mail.claim"):
             result = execute_mail(connection, character_id, action, action_payload, event_id)
-        elif action == "exploration.start":
-            result = _execute_exploration(connection, character, state, action_payload, event_id, random_source)
+        elif action == "reward.claim":
+            result = claim_loot(connection, character_id, action_payload, event_id)
         else:
             raise GameActionError("ACTION_NOT_ALLOWED", "当前动作尚未开放", 409)
         updated_state = connection.execute(

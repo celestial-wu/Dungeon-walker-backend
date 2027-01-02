@@ -29,6 +29,7 @@ CAMP = {"location_id": "camp"}
 RIVER = {"location_id": "river"}
 
 
+@patch.dict(catalog.ADVENTURE_RULES, exploration_seconds=0)
 class QuestTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

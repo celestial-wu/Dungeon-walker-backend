@@ -9,11 +9,11 @@ import uuid
 try:
     from .currency_service import MAX_SQLITE_INTEGER
     from .db import utc_now
-    from .game_catalog import BANK_RULES, INVENTORY_RULES, ITEM_WEIGHTS
+    from .game_catalog import BANK_RULES, INVENTORY_RULES, ITEM_CATALOG, ITEM_WEIGHTS
 except ImportError:
     from currency_service import MAX_SQLITE_INTEGER
     from db import utc_now
-    from game_catalog import BANK_RULES, INVENTORY_RULES, ITEM_WEIGHTS
+    from game_catalog import BANK_RULES, INVENTORY_RULES, ITEM_CATALOG, ITEM_WEIGHTS
 
 
 class InventoryError(Exception):
@@ -64,6 +64,8 @@ def _capacity_limits(container_id):
 
 def _unit_weight(item_id):
     value = ITEM_WEIGHTS.get(item_id) if isinstance(ITEM_WEIGHTS, dict) else None
+    if value is None and item_id not in ITEM_CATALOG and isinstance(INVENTORY_RULES, dict):
+        value = INVENTORY_RULES.get("legacy_weight")
     if type(value) is not int or value < 0:
         raise InventoryError("INTERNAL_ERROR", "物品重量配置异常", 500)
     return value

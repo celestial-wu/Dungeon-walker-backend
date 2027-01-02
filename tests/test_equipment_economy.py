@@ -39,7 +39,9 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.enter_patch(patch.dict(main.app.config, DATABASE=str(self.path), TESTING=True))
         for key in vars(fixture):
             if key.isupper():
-                self.enter_patch(patch.dict(getattr(catalog, key), deepcopy(getattr(fixture, key))))
+                # Use only fixture offers, apart from the base item labels they reference.
+                self.enter_patch(patch.dict(getattr(catalog, key), deepcopy(getattr(fixture, key)),
+                                            clear=key != "ITEM_CATALOG"))
         main.init_db()
         self.client = main.app.test_client()
         self.client.post("/api/v1/auth/register", json={"username": "economy", "password": "test-pass"})
@@ -234,7 +236,7 @@ class EquipmentEconomyTest(unittest.TestCase):
 
     def test_equipment_training_current_hp_level_up_and_removal(self):
         armor, shield = self.state()["inventory"]
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("UPDATE game_states SET hp_current=4, hp_temporary=2")
             connection.execute("UPDATE characters SET experience_points=290")
         equip = {"slot_id": "armor", "stack_id": armor["id"]}
@@ -249,16 +251,19 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.assertEqual(state["inventory"][0]["equipped_slot"], "armor")
         self.assertEqual(state["equipment"]["shield"]["stack_id"], shield["id"])
         main.app.config["GAME_RANDOM_SOURCE"] = lambda: 0
-        self.act("exploration.start", {"location_id": "camp"}, 3)
+        main.app.config["GAME_CLOCK"] = lambda: 10
+        run = self.act("exploration.start", {"location_id": "camp"}, 3)["result"]["run"]
+        main.app.config["GAME_CLOCK"] = lambda: run["due_at"] / 1000
+        self.act("adventure.resolve", {k: run[k] for k in ("run_id", "round_no", "run_version")}, 4)
         self.assertEqual(self.state()["armor_class"], 19)
         self.assertEqual(self.state()["hp"]["current"], 12)
         self.assertEqual(self.state()["character"]["level"], 2)
-        self.act("equipment.unequip", {"slot_id": "armor"}, 4)
-        self.act("equipment.unequip", {"slot_id": "shield"}, 5)
+        self.act("equipment.unequip", {"slot_id": "armor"}, 5)
+        self.act("equipment.unequip", {"slot_id": "shield"}, 6)
         self.assertEqual(self.state()["armor_class"], 12)
         self.assertEqual(self.state()["equipment"], {})
         self.assertEqual(self.state()["hp"], {"current": 12, "maximum": 20, "temporary": 2})
-        self.act("equipment.unequip", {"slot_id": "shield"}, 6, error="ACTION_NOT_ALLOWED")
+        self.act("equipment.unequip", {"slot_id": "shield"}, 7, error="ACTION_NOT_ALLOWED")
 
     def test_cannot_equip_foreign_bank_untrained_or_wrong_slot(self):
         armor, shield = self.state()["inventory"]
@@ -852,6 +857,7 @@ class EquipmentEconomyTest(unittest.TestCase):
         self.assertEqual(river, {
             "from_location_id": "camp", "destination_id": "river", "destination_name": "寇托斯河谷",
             "minimum_level": 1, "region": "寇托斯山脉", "travel_minutes": 30,
+            "via": [], "free_return": True,
             "arrival_time_of_day": "night", "cost_copper": 0,
         })
         self.assertEqual((tower["destination_id"], tower["minimum_level"]), ("tower", 2))

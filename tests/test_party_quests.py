@@ -31,6 +31,9 @@ class PartyQuestTest(unittest.TestCase):
         self.addCleanup(self._restore_config)
         self.catalog_patch = patch.dict(game_catalog.PARTY_QUEST_DEFINITIONS,
                                         PARTY_QUEST_DEFINITIONS, clear=True)
+        timing = patch.dict(game_catalog.ADVENTURE_RULES, exploration_seconds=0)
+        timing.start()
+        self.addCleanup(timing.stop)
         self.catalog_patch.start()
         self.addCleanup(self.catalog_patch.stop)
         main.init_db()

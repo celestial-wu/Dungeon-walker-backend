@@ -409,6 +409,11 @@ def execute_party_action(
             connection.commit()
             return response
 
+        if connection.execute("""
+            SELECT 1 FROM game_states WHERE character_id = ?
+            AND (active_run_id IS NOT NULL OR active_battle_id IS NOT NULL)
+        """, (character_id,)).fetchone():
+            _fail("ADVENTURE_IN_PROGRESS", "请先结束当前行动或战斗")
         result = _execute_action(connection, character_id, action, expected_version, payload)
         response = {"ok": True, "result": result}
         connection.execute("""

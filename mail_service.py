@@ -8,13 +8,13 @@ import sqlite3
 try:
     from .currency_service import MAX_SQLITE_INTEGER, apply_currency_delta
     from .db import utc_now
-    from .game_catalog import INITIAL_MAIL, ITEM_CATALOG
+    from .game_catalog import INITIAL_MAIL, ITEM_CATALOG, MAIL_RULES
     from .game_errors import GameActionError, validate_intent
     from .inventory_service import grant_inventory_item
 except ImportError:
     from currency_service import MAX_SQLITE_INTEGER, apply_currency_delta
     from db import utc_now
-    from game_catalog import INITIAL_MAIL, ITEM_CATALOG
+    from game_catalog import INITIAL_MAIL, ITEM_CATALOG, MAIL_RULES
     from game_errors import GameActionError, validate_intent
     from inventory_service import grant_inventory_item
 
@@ -62,6 +62,17 @@ def deliver_mail(connection: sqlite3.Connection, character_id: str, delivery_id:
             raise GameActionError("MAIL_DELIVERY_CONFLICT", "同一投递编号不能用于不同邮件", 409)
         return str(existing["id"])
 
+    if items or copper:
+        limit = MAIL_RULES.get("max_unclaimed")
+        if type(limit) is not int or limit < 0:
+            raise GameActionError("INTERNAL_ERROR", "收件箱容量配置异常", 500)
+        count = connection.execute("""
+            SELECT COUNT(*) FROM mail_messages m
+            WHERE m.character_id = ? AND m.deleted_at IS NULL AND m.claimed_at IS NULL
+              AND (m.copper > 0 OR EXISTS (SELECT 1 FROM mail_items i WHERE i.mail_id = m.id))
+        """, (character_id,)).fetchone()[0]
+        if count >= limit:
+            raise GameActionError("MAILBOX_FULL", "收件箱待领附件已满，请先领取", 409)
     # Freeze the names and quantities with the message, independently of later catalog edits.
     attachments = []
     for item_id, quantity in sorted(items.items()):

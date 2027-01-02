@@ -21,6 +21,11 @@ MIGRATION_MODULES = (
     "migrations.011_battles",
     "migrations.012_parties",
     "migrations.013_party_quests",
+    "migrations.014_reward_deliveries",
+    "migrations.015_adventure_runs",
+    "migrations.016_site_progress",
+    "migrations.017_recovery",
+    "migrations.018_battle_context",
 )
 
 

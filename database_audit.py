@@ -31,6 +31,13 @@ JSON_COLUMNS = (
     ("inventory_grant_events", "action_event_id", "result_json"),
     ("party_events", "id", "detail_json"),
     ("party_action_requests", "character_id", "response_json"),
+    ("reward_deliveries", "delivery_id", "receipt_json"),
+    ("adventure_runs", "run_id", "snapshot_json"),
+    ("adventure_runs", "run_id", "policy_json"),
+    ("adventure_rounds", "run_id", "result_json"),
+    ("battle_context", "battle_id", "source_json"),
+    ("battle_context", "battle_id", "strategy_json"),
+    ("battle_context", "battle_id", "runtime_json"),
 )
 REQUIRED_TABLES = {
     "schema_migrations",
@@ -63,6 +70,14 @@ REQUIRED_TABLES = {
     "party_quest_objectives",
     "party_quest_members",
     "party_quest_progress_events",
+    "reward_deliveries",
+    "adventure_runs",
+    "adventure_rounds",
+    "site_progress",
+    "site_progress_events",
+    "character_resources",
+    "active_effects",
+    "battle_context",
 }
 
 

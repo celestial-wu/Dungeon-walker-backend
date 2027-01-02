@@ -220,6 +220,7 @@ class MailTest(unittest.TestCase):
         self.assertFalse(self.rows("SELECT * FROM currency_ledger"))
         self.assertEqual(self.get()["unread_count"], 1)
 
+    @patch.dict(catalog.INVENTORY_RULES, max_weight=2**53 + 1)
     def test_single_type_attachments_keep_exact_large_integers(self):
         n = 2**53 + 1
         with patch.dict(catalog.INITIAL_MAIL, {

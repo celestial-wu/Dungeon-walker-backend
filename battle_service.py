@@ -9,15 +9,22 @@ import re
 import secrets
 
 try:
+    from .inventory_service import consume_stack
+    from .tactics_service import bandages, basic_choice, freeze_strategy
     from .db import utc_now
     from .game_catalog import BATTLE_ENCOUNTERS, TRAVEL_LOCATIONS
     from .game_errors import GameActionError, validate_intent
     from .game_state import MAX_JS_SAFE_INTEGER
 except ImportError:
+    from inventory_service import consume_stack
+    from tactics_service import bandages, basic_choice, freeze_strategy
     from db import utc_now
     from game_catalog import BATTLE_ENCOUNTERS, TRAVEL_LOCATIONS
     from game_errors import GameActionError, validate_intent
     from game_state import MAX_JS_SAFE_INTEGER
+
+
+TURN_ACTIONS = {"battle.attack", "battle.use", "battle.flee", "battle.auto"}
 
 
 def _text(value):
@@ -62,6 +69,14 @@ def _participants(connection, battle_id):
     return {row["role"]: dict(row) for row in rows}
 
 
+def _context(connection, battle_id):
+    row = connection.execute("SELECT * FROM battle_context WHERE battle_id=?", (battle_id,)).fetchone()
+    if not row:
+        raise GameActionError("BATTLE_TURN_CONFLICT", "战斗记录不完整，无法继续", 409)
+    return {"source": json.loads(row["source_json"]), "strategy": json.loads(row["strategy_json"]),
+            "runtime": json.loads(row["runtime_json"]), "outcome": row["outcome"]}
+
+
 def battle_view(connection, character_id, location_id):
     """Only fetch the latest session and its last event, including after a reload."""
     session = connection.execute("""
@@ -73,12 +88,18 @@ def battle_view(connection, character_id, location_id):
         last = connection.execute("""
             SELECT detail_json FROM battle_events WHERE battle_id = ? AND version = ?
         """, (session["id"], session["version"])).fetchone()
+        context = _context(connection, session["id"])
         battle = {
             "battle_id": str(session["id"]), "battle_version": session["version"],
             "encounter_id": session["encounter_id"], "location_id": session["location_id"],
-            "status": session["status"], "round": session["round_no"], "turn": session["turn"],
+            "status": context["outcome"] or session["status"], "round": session["round_no"], "turn": session["turn"],
+            "source": context["source"], "strategy": context["strategy"],
             "participants": _participants(connection, session["id"]), "last_event": json.loads(last[0]),
         }
+        if battle["status"] == "active":
+            player = battle["participants"]["player"]
+            _, battle["supplies"] = bandages(connection, character_id, player, context["strategy"])
+            battle["next_decision"] = basic_choice(context["strategy"], player, battle["supplies"])
     encounters = []
     if not session or session["status"] != "active":
         for key, rule in BATTLE_ENCOUNTERS.items():
@@ -131,16 +152,20 @@ def battle_report_page(connection, character_id, battle_id, before, limit):
     }
 
 
-def _start(connection, character, state, payload, now):
-    validate_intent(payload, "encounter_id", "encounter_version")
-    key = payload["encounter_id"]
-    if key not in BATTLE_ENCOUNTERS:
-        raise GameActionError("CONTENT_NOT_FOUND", "该对手不存在或已下架", 404)
-    rule = BATTLE_ENCOUNTERS[key]
+def _start(connection, character, state, payload, now, encounter=None, source=None):
+    if encounter is None:
+        validate_intent(payload, "encounter_id", "encounter_version")
+        key = payload["encounter_id"]
+        if key not in BATTLE_ENCOUNTERS:
+            raise GameActionError("CONTENT_NOT_FOUND", "该对手不存在或已下架", 404)
+        rule = BATTLE_ENCOUNTERS[key]
+        source = {"kind": "practice"}
+    else:
+        key, rule = encounter["id"], encounter["rule"]
     if not _valid_rule(key, rule):
         raise GameActionError("INTERNAL_ERROR", "战斗配置异常，无法开战", 500)
     version = _preview(key, rule)["encounter_version"]
-    if version != payload["encounter_version"]:
+    if encounter is None and version != payload["encounter_version"]:
         raise GameActionError("ENCOUNTER_CHANGED", "对手信息已变化，请重新确认", 409)
     if state["current_location_id"] != rule["location_id"] or state["hp_current"] <= 0:
         raise GameActionError("ACTION_NOT_ALLOWED", "当前地点或生命值不允许开战", 409)
@@ -165,9 +190,15 @@ def _start(connection, character, state, payload, now):
         (battle_id, "npc", rule["name"], rule["hp"], rule["hp"], 0, rule["armor_class"], rule["attack_bonus"],
          rule["damage_die"], rule["damage_type"], rule["player_damage_type"] in rule["resistances"]),
     ])
+    strategy = freeze_strategy(connection, state)
+    connection.execute("""
+        INSERT INTO battle_context(battle_id,source_json,strategy_json) VALUES (?,?,?)
+    """, (battle_id, json.dumps(source, ensure_ascii=False), json.dumps(strategy, ensure_ascii=False)))
+    origin = source.get("name", "独立陪练") + " · "
     return {
         "battle_id": str(battle_id), "battle_version": 1, "round": 1, "status": "active",
-        "encounter_id": key, "strikes": [], "message": f"你与{rule['name']}开始战斗。轮到你行动。",
+        "source": source, "strategy": strategy, "participants": _participants(connection, battle_id),
+        "encounter_id": key, "strikes": [], "message": origin + f"你与{rule['name']}开始战斗。轮到你行动。",
     }
 
 
@@ -199,7 +230,7 @@ def _strike(actor, target, random_source):
     }
 
 
-def _attack(connection, state, payload, now, random_source):
+def _turn(connection, state, action, payload, now, random_source):
     validate_intent({k: v for k, v in payload.items() if k != "battle_version"}, "battle_id")
     version = payload.get("battle_version")
     if type(version) is not int or not 1 <= version <= MAX_JS_SAFE_INTEGER:
@@ -219,44 +250,65 @@ def _attack(connection, state, payload, now, random_source):
             or min(player["hp_current"], npc["hp_current"]) <= 0):
         raise GameActionError("ACTION_NOT_ALLOWED", "参战者生命状态异常，回合未结算", 409)
 
-    # The NPC response, if any, is resolved before another client can act.
-    strikes = [_strike(player, npc, random_source)]
-    if npc["hp_current"]:
+    context = _context(connection, battle_id)
+    strategy = context["strategy"]
+    stack, supplies = bandages(connection, state["character_id"], player, strategy)
+    decision = basic_choice(strategy, player, supplies, None if action == "battle.auto" else action.split(".")[1])
+    selected = decision["action"]
+    messages = [decision["message"]]
+    consumed = None
+    if selected == "use":
+        consume_stack(connection, state["character_id"], stack, 1)
+        gain = min(supplies["heal_hp"], player["hp_maximum"] - player["hp_current"])
+        player["hp_current"] += gain
+        consumed = {"item_id": "reed-wrap", "quantity": 1, "hp_gained": gain, "remaining": supplies["available"] - 1}
+        messages.append(f"消耗 1 份敷料，恢复 {gain} HP")
+    strikes = [_strike(player, npc, random_source)] if selected == "attack" else []
+    if npc["hp_current"] and selected != "flee":
         strikes.append(_strike(npc, player, random_source))
-    status = "won" if not npc["hp_current"] else "lost" if not player["hp_current"] else "active"
+    status = "fled" if selected == "flee" else "won" if not npc["hp_current"] else "lost" if not player["hp_current"] else "active"
     active = status == "active"
+    if not active:
+        connection.execute("UPDATE battle_context SET outcome=? WHERE battle_id=?", (status, battle_id))
     connection.executemany("""
         UPDATE battle_participants SET hp_current = ?, hp_temporary = ? WHERE battle_id = ? AND role = ?
     """, [(row["hp_current"], row["hp_temporary"], battle_id, row["role"]) for row in fighters.values()])
     connection.execute("""
         UPDATE battle_sessions SET version = version + 1, round_no = round_no + ?, turn = ?, status = ?, ended_at = ?
         WHERE id = ?
-    """, (int(active), "player" if active else None, status, None if active else now, battle_id))
+    """, (int(active), "player" if active else None, "lost" if status == "fled" else status,
+          None if active else now, battle_id))
     state["hp_current"], state["hp_temporary"] = player["hp_current"], player["hp_temporary"]
-    messages = []
     for strike in strikes:
         name = "你" if strike["actor"] == "player" else npc["name"]
         messages.append(f"{name}造成 {strike['damage']} 点伤害" if strike["hit"] else f"{name}未命中")
-    ending = {"won": "你获胜了。", "lost": "你已倒地，战斗结束。", "active": ""}[status]
+    ending = {"won": "你获胜了。", "lost": "你已倒地，请回营休息。", "fled": "已安全撤离。", "active": ""}[status]
     return {
         "battle_id": str(battle_id), "battle_version": version + 1, "round": session["round_no"],
-        "status": status, "strikes": strikes,
+        "status": status, "strikes": strikes, "decision": decision, "source": context["source"],
+        "participants": fighters, "consumed": consumed,
         "message": f"第 {session['round_no']} 回合，" + "，".join(messages) + "。" + ending,
     }
 
 
-def execute_battle(connection, character, state, action, payload, event_id, random_source):
+def execute_battle(connection, character, state, action, payload, event_id, random_source, *,
+                   encounter=None, source=None, on_end=None):
     now = utc_now()
     if action == "battle.start":
-        result = _start(connection, character, state, payload, now)
+        result = _start(connection, character, state, payload, now, encounter, source)
     else:
-        result = _attack(connection, state, payload, now, random_source)
+        result = _turn(connection, state, action, payload, now, random_source)
     battle_id = int(result["battle_id"])
+    ending_run = result["status"] != "active" and result["source"]["kind"] == "explore"
+    # A victorious source round writes HP, level gains and the single character version bump.
+    settles = ending_run and result["status"] == "won"
     connection.execute("""
         UPDATE game_states SET active_battle_id = ?, hp_current = ?, hp_temporary = ?,
-            state_version = state_version + 1, updated_at = ? WHERE character_id = ?
+            state_version = state_version + ?, updated_at = ? WHERE character_id = ?
     """, (battle_id if result["status"] == "active" else None, state["hp_current"], state["hp_temporary"],
-          now, character["id"]))
+          int(not settles), now, character["id"]))
+    if ending_run:
+        on_end(result)
     connection.execute("""
         INSERT INTO battle_events (battle_id, version, action_event_id, action, detail_json, created_at)
         VALUES (?, ?, ?, ?, ?, ?)

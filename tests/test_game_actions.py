@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import game_service
+from game_catalog import ADVENTURE_RULES, INVENTORY_RULES
 import main
 from currency_service import apply_currency_delta
 from game_catalog import BANK_RULES, EXPLORATION_CURRENCY_REWARDS, EXPLORATION_ITEM_REWARDS, ITEM_CATALOG, ITEM_USE_RULES
@@ -67,7 +68,7 @@ def valid_payload():
 class ItemCatalogTest(unittest.TestCase):
     @patch.dict(EXPLORATION_ITEM_REWARDS, CLUE_REWARDS, clear=True)
     def test_exploration_item_requires_both_location_and_result(self):
-        with patch.object(game_service, "grant_inventory_item") as grant:
+        with patch.object(game_service, "deliver_loot") as grant:
             for location, result in (("river", "useful_clue"), ("camp", "quiet_search")):
                 reward = game_service._grant_exploration_item(None, "character", location, result, "event")
                 self.assertIsNone(reward)
@@ -80,6 +81,7 @@ class ItemCatalogTest(unittest.TestCase):
         self.assertEqual(catalog["items"], {"sample": {"name": "样品", "type": "材料"}})
 
 
+@patch.dict(ADVENTURE_RULES, exploration_seconds=0)
 class GameActionTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -185,6 +187,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(len(self.get_state()["logs"]), 2)
 
     @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_bank_whole_stack_round_trip_preserves_display_and_exact_quantity(self):
         amount = 2**63 - 1
         self.seed_inventory("field-notes", amount)
@@ -277,6 +280,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(invalid.json["error"]["code"], "VALIDATION_FAILED")
         self.assertEqual(self.get_state(), before)
 
+    @patch.dict(BANK_RULES, {"access_location_ids": set(), "max_stacks": None}, clear=True)
     def test_bank_is_disabled_until_access_and_capacity_are_configured(self):
         self.get_state()
         response = self.get_bank()
@@ -397,13 +401,16 @@ class GameActionTest(unittest.TestCase):
         url = f"/api/v1/game/{self.character_id}/item-catalog"
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["catalog_version"], "preview-1")
+        self.assertEqual(response.json["catalog_version"], "river-1")
         self.assertEqual(response.json["items"], {
             "old-coin": {"name": "旧铜币", "type": "材料"},
             "healing-potion": {"name": "治疗药水", "type": "消耗品"},
             "trail-ration": {"name": "旅途口粮", "type": "消耗品"},
             "silver-scrap": {"name": "银质碎片", "type": "材料"},
             "field-notes": {"name": "残页线索", "type": "任务物品"},
+            "blue-reed": {"name": "蓝芦", "type": "材料"},
+            "gauze": {"name": "净布", "type": "材料"},
+            "reed-wrap": {"name": "蓝芦敷料", "type": "消耗品"},
         })
         self.assertEqual(self.client.get(url).json, response.json)
         self.assertEqual(self.client.get(url + "?price=1").status_code, 422)
@@ -444,6 +451,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json, {
             "state_version": 1, "currency": {"copper_total": 0}, "total_stacks": 0,
+            "capacity": {"max_stacks": 20, "max_weight": 60, "weight": 0},
             "inventory": [], "has_more": False, "next_cursor": None,
         })
         with closing(main.connect_db()) as connection:
@@ -479,6 +487,7 @@ class GameActionTest(unittest.TestCase):
         self.assertIsNone(second["next_cursor"])
         self.assertEqual(self.get_state(), full)
 
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_inventory_default_and_maximum_page_size(self):
         with closing(main.connect_db()) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -493,6 +502,7 @@ class GameActionTest(unittest.TestCase):
                 self.assertTrue(page["has_more"])
                 self.assertIsNotNone(page["next_cursor"])
 
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_inventory_preserves_exact_large_quantities_for_browsers(self):
         amount = 2**63 - 1
         with closing(main.connect_db()) as connection:
@@ -647,6 +657,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(refreshed["logs"], [])
 
     @patch.dict(BANK_RULES, {"access_location_ids": {"camp"}, "max_stacks": 1}, clear=True)
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_inventory_sort_requires_all_pages_and_leaves_bank_and_items_intact(self):
         token = self.get_state()["csrf_token"]
         with closing(main.connect_db()) as connection:
@@ -864,6 +875,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(self.get_state()["state"]["inventory"], [])
 
     @patch.dict(ITEM_USE_RULES, POTION_RULES, clear=True)
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_inventory_use_concurrent_requests_consume_one_and_preserve_exact_quantity(self):
         amount = 2**63 - 1
         initial = self.injured_with_potions(amount)
@@ -942,6 +954,7 @@ class GameActionTest(unittest.TestCase):
         self.assertEqual(refreshed["inventory"][0]["quantity"], 3)
         self.assertEqual(len(self.get_state()["logs"]), 1)
 
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_inventory_drop_large_unknown_item_logs_exact_quantity_without_payment(self):
         token = self.get_state()["csrf_token"]
         amount = 2**63 - 1
@@ -1325,6 +1338,7 @@ class GameActionTest(unittest.TestCase):
         retry = self.post_action(explore_camp(), "retry", start["csrf_token"])
         self.assertEqual(retry.json["result"]["item_reward"]["quantity_after"], 2)
 
+    @patch.dict(INVENTORY_RULES, clear=True)
     def test_exploration_item_exact_large_quantities_and_stack_overflow(self):
         maximum = 2**63 - 1
         rewards = {("camp", "useful_clue"): {"item_id": "field-notes", "quantity": maximum}}

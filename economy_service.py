@@ -128,11 +128,12 @@ def _valid_rule(action, rule):
             and isinstance(rule.get("output_id"), str) and rule["output_id"] in ITEM_CATALOG
             and _valid_amount(rule.get("output_quantity")) and _valid_amount(rule.get("cost_copper"), 0)
         )
-    allowed |= {"name", "skill_id", "dc", "reward_copper"}
+    allowed |= {"name", "skill_id", "dc", "reward_copper", "duration_seconds"}
     return (
         rule.keys() <= allowed and isinstance(rule.get("name"), str) and bool(rule["name"].strip())
         and isinstance(rule.get("skill_id"), str) and rule["skill_id"] in CATALOG["skills"]
         and _valid_amount(rule.get("dc")) and _valid_amount(rule.get("reward_copper"))
+        and type(rule.get("duration_seconds", 0)) is int and 0 <= rule.get("duration_seconds", 0) <= 86400
     )
 
 
@@ -185,7 +186,7 @@ def _skill_bonuses(character):
 def _activity_version(activity_id, rule, bonus):
     skill = rule["skill_id"]
     terms = [activity_id, rule["name"], skill, CATALOG["skill_names"][skill], bonus,
-             rule["dc"], rule["reward_copper"], rule["advance_time"]]
+             rule["dc"], rule["reward_copper"], rule["advance_time"], rule.get("duration_seconds", 0)]
     return _terms_version(terms)
 
 
@@ -195,6 +196,71 @@ def _with_exact_text(result):
             result[key + "_text"] = str(value)
     return result
 
+
+def economy_services(connection, character, location):
+    """Show where to go without exposing the prices or terms of ineligible offers."""
+    services = {}
+    skills = _skill_bonuses(character)
+    for action, feature in (("shop.buy", "shop"), ("craft.start", "workshop"), ("income.start", "income")):
+        definitions = CATALOGS[action][2]
+        valid = [(key, rule) for key, rule in definitions.items() if _valid_rule(action, rule)]
+        local = [(key, rule) for key, rule in valid if location in rule["location_ids"]]
+        eligible = [(key, rule) for key, rule in local if _eligible(rule, character, location)
+                    and (action != "income.start" or rule["skill_id"] in skills)]
+        if not valid:
+            status = "error" if definitions else "closed"
+        elif not local:
+            status = "elsewhere"
+        elif not eligible:
+            status = "locked"
+        elif action == "shop.buy" and not any(_remaining(connection, character["id"], key, rule)
+                                               for key, rule in eligible):
+            status = "sold_out"
+        else:
+            status = "open"
+        services[feature] = {
+            "status": status,
+            "locations": sorted({place for _, rule in valid for place in rule["location_ids"]}),
+        }
+        if status == "locked":
+            services[feature]["minimum_level"] = min(rule.get("minimum_level", 1) for _, rule in local)
+    return services
+
+
+def _ingredient_counts(connection, character_id):
+    """Count exactly, without SQLite SUM overflow or a query per recipe."""
+    counts = {}
+    rows = connection.execute("""
+        SELECT s.item_id, s.quantity, s.container_id, e.slot_id
+        FROM inventory_stacks s LEFT JOIN character_equipment e ON e.inventory_stack_id = s.id
+        WHERE s.character_id = ? AND s.container_id IN ('inventory', 'bank')
+    """, (character_id,))
+    for row in rows:
+        item = counts.setdefault(row["item_id"], {"available": 0, "reserved": 0, "bank": 0})
+        if row["container_id"] == "bank":
+            item["bank"] += row["quantity"]
+        else:
+            reserved = int(row["slot_id"] is not None)
+            item["available"] += row["quantity"] - reserved
+            item["reserved"] += reserved
+    return counts
+
+
+def _ingredient(item, quantity, counts, character, location):
+    values = counts.get(item, {"available": 0, "reserved": 0, "bank": 0})
+    sources = []
+    if values["bank"]:
+        sources.append({"feature": "bank", "label": "从银行取回"})
+    if any(_valid_rule("shop.buy", offer) and _eligible(offer, character, location)
+           and offer["item_id"] == item for offer in SHOP_OFFERS.values()):
+        sources.append({"feature": "shop", "label": "到店铺购买"})
+    if any(_valid_rule("craft.start", recipe) and _eligible(recipe, character, location)
+           and recipe["output_id"] == item for recipe in CRAFT_RECIPES.values()):
+        sources.append({"feature": "workshop", "label": "在工坊制作" + ITEM_CATALOG[item]["name"]})
+    if item == "blue-reed":
+        sources.append({"feature": "explore" if location == "river" else "travel", "label": "前往河谷采芦"})
+    return _with_exact_text({"item_id": item, "name": ITEM_CATALOG[item]["name"],
+                             "quantity": quantity, **values, "sources": sources})
 
 def economy_catalog(connection, character, location):
     """Expose only available choices, never the internal rule dictionaries."""
@@ -211,6 +277,7 @@ def economy_catalog(connection, character, location):
         result["exchange_version"] = exchange_version(rates)
         result["exchange_wallet"] = _with_exact_text({"copper_total": total, **coins})
     skills = _skill_bonuses(character) if INCOME_ACTIVITIES else {}
+    counts = _ingredient_counts(connection, character["id"]) if CRAFT_RECIPES else {}
     for action, (_, _, definitions) in CATALOGS.items():
         for key, rule in definitions.items():
             if not _valid_rule(action, rule) or not _eligible(rule, character, location):
@@ -226,7 +293,7 @@ def economy_catalog(connection, character, location):
                     "id": key, "name": ITEM_CATALOG[rule["output_id"]]["name"],
                     "recipe_version": _recipe_version(key, rule),
                     "quantity": rule["output_quantity"], "cost_copper": rule["cost_copper"],
-                    "ingredients": [_with_exact_text({"name": ITEM_CATALOG[item]["name"], "quantity": count})
+                    "ingredients": [_ingredient(item, count, counts, character, location)
                                     for item, count in sorted(rule["ingredients"].items())],
                     "advance_time": rule["advance_time"],
                 }))
@@ -239,6 +306,7 @@ def economy_catalog(connection, character, location):
                 result["activities"].append(_with_exact_text({
                     "id": key, "name": rule["name"], "skill": CATALOG["skill_names"][rule["skill_id"]],
                     "activity_version": _activity_version(key, rule, bonus),
+                    "duration_seconds": rule.get("duration_seconds", 0),
                     "success_percent": successes * 5,
                     "reward_copper": rule["reward_copper"], "advance_time": rule["advance_time"],
                 }))
@@ -317,9 +385,47 @@ def _earn(connection, character_id, activity_id, rule, bonus, event_id, random_s
     return result
 
 
+def freeze_income(character, state, payload):
+    """Freeze the accepted check, not the random roll. Zero duration is the legacy immediate mode."""
+    fields = ("activity_id", "activity_version") if "activity_version" in payload else ("activity_id",)
+    validate_intent(payload, *fields)
+    key = payload["activity_id"]
+    rule = INCOME_ACTIVITIES.get(key)
+    if not INCOME_ACTIVITIES:
+        raise GameActionError("ACTION_NOT_ALLOWED", "工作尚未开放", 409)
+    if key not in INCOME_ACTIVITIES:
+        raise GameActionError("CONTENT_NOT_FOUND", "工作不存在", 404)
+    if not _valid_rule("income.start", rule):
+        logging.getLogger(__name__).error("Invalid configuration for income.start/%s", key)
+        raise GameActionError("INTERNAL_ERROR", "工作配置异常，本次未结算", 500)
+    if not _eligible(rule, character, state["current_location_id"]):
+        raise GameActionError("ACTION_NOT_ALLOWED", "当前地点、职业或等级不满足条件", 409)
+    bonus = _skill_bonuses(character).get(rule["skill_id"])
+    if bonus is None:
+        raise GameActionError("INTERNAL_ERROR", "角色技能数据异常，本次未结算", 500)
+    version = _activity_version(key, rule, bonus)
+    if payload.get("activity_version", version) != version:
+        raise GameActionError("INCOME_ACTIVITY_CHANGED", "工作条件已变化，本次未进行检定，请重新确认。", 409)
+    return {"kind": "income", "target_id": key, "bonus": bonus, "version": version,
+            "duration_seconds": rule.get("duration_seconds", 0),
+            **{k: rule[k] for k in ("name", "dc", "skill_id", "reward_copper", "advance_time")}}
+
+
+def settle_income(connection, character, state, terms, event_id, random_source):
+    result = _earn(connection, character["id"], terms["target_id"], terms, terms["bonus"], event_id, random_source)
+    period = TIME_OF_DAY_NEXT[state["time_of_day"]] if terms["advance_time"] else state["time_of_day"]
+    connection.execute("""
+        UPDATE game_states SET state_version = state_version + 1, time_of_day = ?, updated_at = ?
+        WHERE character_id = ?
+    """, (period, utc_now(), character["id"]))
+    return _with_exact_text({**result, "time_of_day": period})
+
+
 def execute_economy(connection: sqlite3.Connection, character, state, action, payload, event_id, random_source):
     character_id = character["id"]
     time_of_day = state["time_of_day"]
+    if action == "income.start":
+        return settle_income(connection, character, state, freeze_income(character, state, payload), event_id, random_source)
     if action == "currency.exchange":
         result = exchange_currency(connection, character_id, payload)
     else:
@@ -348,13 +454,6 @@ def execute_economy(connection: sqlite3.Connection, character, state, action, pa
             if confirmed_version is not None and confirmed_version != _recipe_version(key, rule):
                 raise GameActionError("CRAFT_RECIPE_CHANGED", "配方已变化，本次未消耗材料或铜币，请重新确认。", 409)
             result = _craft(connection, character_id, key, rule, event_id)
-        else:
-            bonus = _skill_bonuses(character).get(rule["skill_id"])
-            if bonus is None:
-                raise GameActionError("INTERNAL_ERROR", "角色技能数据异常，本次未结算", 500)
-            if confirmed_version is not None and confirmed_version != _activity_version(key, rule, bonus):
-                raise GameActionError("INCOME_ACTIVITY_CHANGED", "工作条件已变化，本次未进行检定，请重新确认。", 409)
-            result = _earn(connection, character_id, key, rule, bonus, event_id, random_source)
         if rule.get("advance_time"):
             time_of_day = TIME_OF_DAY_NEXT[time_of_day]
     connection.execute("""

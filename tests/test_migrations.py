@@ -43,7 +43,7 @@ class MigrationTest(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type = 'table'"
                 )
             }
-        self.assertEqual(versions, ["001", "002", "003", "004", "005", "006", "007", "008", "009", "010", "011", "012", "013"])
+        self.assertEqual(versions, [f"{number:03}" for number in range(1, 19)])
         self.assertTrue(
             {
                 "users",
@@ -73,6 +73,14 @@ class MigrationTest(unittest.TestCase):
                 "party_quest_objectives",
                 "party_quest_members",
                 "party_quest_progress_events",
+                "reward_deliveries",
+                "adventure_runs",
+                "adventure_rounds",
+                "site_progress",
+                "site_progress_events",
+                "character_resources",
+                "active_effects",
+                "battle_context",
             }.issubset(tables)
         )
 
@@ -104,6 +112,8 @@ class MigrationTest(unittest.TestCase):
             self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
             self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
+    @patch.dict(game_catalog.INITIAL_MAIL, clear=True)
+    @patch.dict(game_catalog.QUEST_DEFINITIONS, clear=True)
     def test_009_preserves_008_state_ledger_and_action_replay(self):
         with patch.object(migrations, "MIGRATION_MODULES", migrations.MIGRATION_MODULES[:8]):
             main.init_db()
@@ -130,6 +140,7 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM currency_ledger").fetchone()[0], 1)
             self.assertFalse(connection.execute("PRAGMA foreign_key_check").fetchall())
 
+    @patch.dict(game_catalog.INITIAL_MAIL, clear=True)
     def test_010_preserves_existing_quest_without_delivering_initial_mail_again(self):
         from tests import mail_fixture, quest_fixture
 

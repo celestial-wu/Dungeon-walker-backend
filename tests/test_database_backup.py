@@ -8,9 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import main
+from migrations import MIGRATION_MODULES
 from database_backup import DatabaseIntegrityError, create_backup, restore_backup
 from tests.test_game_actions import valid_payload
 
@@ -41,12 +43,13 @@ class DatabaseBackupTest(unittest.TestCase):
 
         self.assertTrue(backup_result["audit"]["ok"])
         self.assertTrue(restore_result["audit"]["ok"])
-        with sqlite3.connect(restored_path) as connection:
+        with closing(sqlite3.connect(restored_path)) as connection:
             self.assertEqual(
                 connection.execute("SELECT name FROM characters WHERE id = ?", (self.character_id,)).fetchone()[0],
                 "河岸行者",
             )
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0], 13)
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0],
+                             len(MIGRATION_MODULES))
 
     def test_cli_creates_and_restores_a_backup(self):
         project_root = Path(__file__).resolve().parents[1]

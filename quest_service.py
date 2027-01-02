@@ -110,6 +110,22 @@ def quest_list(connection: sqlite3.Connection, character, location_id: str) -> l
     return list(quests.values())
 
 
+def quest_service_status(character, quests):
+    accepted = {q["quest_id"] for q in quests}
+    rules = [rule for key, rule in QUEST_DEFINITIONS.items()
+             if key not in accepted and _valid_definition(key, rule)]
+    places = sorted({rule["location_id"] for rule in rules})
+    if any(q["status"] != "claimed" for q in quests):
+        return {"status": "open", "locations": places}
+    if rules:
+        eligible = [r for r in rules if r["minimum_level"] <= character["level"]]
+        if not eligible:
+            return {"status": "locked", "locations": places,
+                    "minimum_level": min(r["minimum_level"] for r in rules)}
+        return {"status": "elsewhere", "locations": sorted({r["location_id"] for r in eligible})}
+    return {"status": "completed" if quests else "error" if QUEST_DEFINITIONS else "closed", "locations": []}
+
+
 def _accept(connection, character, state, payload, now):
     validate_intent(payload, "quest_id", "quest_version")
     quest_id = payload["quest_id"]
